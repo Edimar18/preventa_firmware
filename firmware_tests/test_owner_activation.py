@@ -72,6 +72,7 @@ int main() {
                 start = source.index(signature, start+1)
             body = source[source.index('{',start):source.index('{',start)+850]
             self.assertIn('g_owner_active.load()',body,signature)
+            self.assertNotIn('|| g_portal_active',body, 'An activated AP+STA device must keep cloud alerts available')
         start=source.index('const char* smsRecipient() {')
         self.assertNotIn('SMS_RECIPIENT',source[start:source.index('void startCaptivePortal()',start)])
         self.assertIn('preferences.remove("remote_cfg")',source)

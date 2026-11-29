@@ -40,7 +40,7 @@ to the PWA while preserving the private fragment.
 
 AP contains only Wi-Fi setup, live readings and three calibration buttons.
 Tier simulations, SMS/relay tests and image-preview HTTP routes are removed.
-Serial development commands remain. The camera reset adjusts exposure and white
+Activated devices keep readings, push eligibility and alert-image uploads available while the AP is open and home Wi-Fi is connected. Serial development commands remain. The camera reset adjusts exposure and white
 balance; it does not train the model to recognize the room.
 
 Below Tier 3, a short button press retains software standby/resume. At Tier 3+

@@ -2391,7 +2391,7 @@ bool sendReadingToBackend(SmoothedData& s, DerivedData& d, SensorStates& st,
                            FusionData& f, CameraDecision& cd, int initial_tier,
                            int final_tier, ResponseData& r) {
 
-    if (!g_owner_active.load() || WiFi.status() != WL_CONNECTED || g_portal_active) return false;
+    if (!g_owner_active.load() || WiFi.status() != WL_CONNECTED) return false;
 
     if (millis() < g_backend_backoff_until_ms) return false;
 
@@ -2478,7 +2478,7 @@ bool sendReadingToBackend(SmoothedData& s, DerivedData& d, SensorStates& st,
 }
 
 bool postReadingPayloadToBackend(const String& payload, int final_tier) {
-    if (!g_owner_active.load() || WiFi.status() != WL_CONNECTED || g_portal_active) return false;
+    if (!g_owner_active.load() || WiFi.status() != WL_CONNECTED) return false;
     if (millis() < g_backend_backoff_until_ms) return false;
 
     WiFiClientSecure client;
@@ -2521,7 +2521,7 @@ void flushDeferredReadingToBackend() {
 void maybeRequestAlertImage(int tier, bool readingAcknowledged) {
     if (tier < 3) { g_alert_image_peak = 0; g_alert_image_attempts = 0; return; }
     if (!readingAcknowledged || g_last_uploaded_tier < 3 || !g_owner_active.load()
-            || !g_remote_settings.cameraEnabled || g_portal_active || g_cam_query_pending || g_cam_image_streaming
+            || !g_remote_settings.cameraEnabled || g_cam_query_pending || g_cam_image_streaming
             || g_cam_calibration_pending || g_alert_image_attempts >= 3 || tier <= g_alert_image_peak
             || (g_alert_image_attempts && millis() - g_last_alert_image_ms < 15000UL)) return;
     g_cam_alert_request_id = esp_random();
@@ -2537,8 +2537,8 @@ void maybeRequestAlertImage(int tier, bool readingAcknowledged) {
 bool uploadCaptureToBackend(const uint8_t* jpeg, size_t len, float confidence) {
     if (!g_owner_active.load() || !g_cam_alert_expected || !g_cam_alert_stream_verified || g_ui_tier < 3 || g_last_uploaded_tier < 3) return false;
     if (!g_remote_settings.cameraEnabled) return false;
-    if (WiFi.status() != WL_CONNECTED || g_portal_active) {
-        Serial.println("[Capture] WiFi not connected or portal active — skipping capture upload.");
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[Capture] Home Wi-Fi is not connected; skipping upload.");
         return false;
     }
     if (jpeg == nullptr || len < 4 || len > 96 * 1024) return false;
@@ -3069,7 +3069,7 @@ void printDebugSummary(SmoothedData& s, SensorStates& st, FusionData& f,
         s.acs_current, STATE_LABELS[st.acs712],
         STATE_LABELS[st.camera], g_cam_latest_fire_pct,
         f.score, FIRE_TYPES[f.fire_type],
-        backend_ok ? "OK" : (g_portal_active ? "PORTAL" : (WiFi.status() == WL_CONNECTED ? "BACKOFF" : "OFFLINE"))
+        backend_ok ? "OK" : (!g_owner_active.load() ? "NOT ACTIVATED" : (WiFi.status() == WL_CONNECTED ? "BACKOFF" : "OFFLINE"))
     );
 }
 
