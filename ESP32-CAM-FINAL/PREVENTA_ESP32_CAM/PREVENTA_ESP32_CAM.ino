@@ -26,11 +26,12 @@
  *   2. Link Handshake:
  *      Main sends "PING" -> CAM immediately replies "PONG"
  *
- *   3. 10-minute autonomous watchdog:
- *      Captures and transmits image + confidence to Main for backend storage:
- *          FIRE:<confidence_pct>
- *          IMG:<byte_count>
- *          <raw binary JPEG bytes>
+ *   3. Local visual watch, target every 2 seconds:
+ *          VISION:<frame_id>,<fire_pct>,<no_fire_pct>,<elapsed_ms>
+ *      The normal frame is discarded locally; no JPEG is transmitted.
+ *   4. Alert image requested by Main: ALERT:<request_id>
+ *      Sends a newly captured frame with its matching inference, bounded by
+ *      ALERT_BEGIN / ALERT_END request identifiers. No routine flash is used.
  * ============================================================================
  */
 
@@ -75,7 +76,7 @@
 const bool ENABLE_FLASH_ASSIST = true;
 
 // 10-minute independent watchdog
-const unsigned long AUTO_CAPTURE_INTERVAL_MS = 10UL * 60UL * 1000UL;
+const unsigned long AUTO_CAPTURE_INTERVAL_MS = 2000UL;
 
 // TFLite Globals
 const tflite::Model* tflite_model = nullptr;
@@ -332,9 +333,9 @@ void captureAndSend(bool autonomous, bool includeModelInput) {
         return;
     }
     g_inference_running = true;
-    flashPulseOn();
+    if (!autonomous) flashPulseOn();
     camera_fb_t* frame = captureFreshFrame();
-    flashPulseOff();
+    if (!autonomous) flashPulseOff();
 
     uint8_t* preview = frame && includeModelInput
         ? static_cast<uint8_t*>(ps_malloc(kModelInputBmpBytes)) : nullptr;
@@ -347,6 +348,22 @@ void captureAndSend(bool autonomous, bool includeModelInput) {
         Serial.flush();
     }
     free(preview);
+    if (frame) esp_camera_fb_return(frame);
+    g_inference_running = false;
+}
+
+// Normal watch sends only scores. No routine frame leaves this board.
+uint32_t g_vision_frame_id = 0;
+void localVisionWatch() {
+    if (!g_cam_initialized || g_inference_running || g_standby_mode) return;
+    g_inference_running = true;
+    const unsigned long started = millis();
+    camera_fb_t* frame = captureFreshFrame();
+    float fire = 0, noFire = 0;
+    if (frame && runInference(frame, fire, noFire, nullptr)) {
+        Serial.printf("VISION:%lu,%d,%d,%lu\n", static_cast<unsigned long>(++g_vision_frame_id),
+            int(fire * 100.0f), int(noFire * 100.0f), millis() - started);
+    } else Serial.println("VISION_ERROR:inference_or_capture");
     if (frame) esp_camera_fb_return(frame);
     g_inference_running = false;
 }
@@ -472,6 +489,15 @@ void handleCommand(const char* cmd) {
     } else if (strcmp(cmd, "MODEL_INPUT_ONCE") == 0) {
         modelInputRequested = true;
         modelInputRequestedAt = millis();
+    } else if (strncmp(cmd, "ALERT:", 6) == 0) {
+        const unsigned long token = strtoul(cmd + 6, nullptr, 10);
+        if (!token || !g_cam_initialized || g_inference_running || g_standby_mode) {
+            Serial.printf("ALERT_ERROR:%lu\n", token); return;
+        }
+        Serial.printf("ALERT_BEGIN:%lu\n", token);
+        captureAndSend(true, false); // Fresh frame, matching inference/JPEG; no flash.
+        Serial.printf("ALERT_END:%lu\n", token);
+        g_last_auto_capture_ms = millis();
     } else if (strcmp(cmd, "PREDICT") == 0 || strcmp(cmd, "CAPTURE") == 0 || strcmp(cmd, "SNAP") == 0) {
         const bool preview = modelInputRequested && millis() - modelInputRequestedAt < 15000UL;
         modelInputRequested = false;
@@ -593,6 +619,6 @@ void loop() {
     unsigned long now = millis();
     if (!g_standby_mode && (now - g_last_auto_capture_ms >= AUTO_CAPTURE_INTERVAL_MS)) {
         g_last_auto_capture_ms = now;
-        captureAndSend(true, false);
+        localVisionWatch();
     }
 }

@@ -86,7 +86,13 @@ class CameraRecoveryTests(unittest.TestCase):
         receiver=source[source.index('void clearSetupPreview() {'):]
         receiver=receiver[:receiver.index('\n// ============================================================================')]
         harness=COMMON+r'''
+#include "vision_policy.h"
+using std::max;
 SerialMock Serial,camSerial;
+preventa::VisionEvidence g_vision_evidence;
+bool g_standby_active=false,g_cam_alert_expected=false,g_cam_alert_stream_verified=false;
+uint32_t g_cam_alert_request_id=0;
+int g_ui_tier=0,g_last_uploaded_tier=0,g_alert_image_peak=0,g_alert_image_request_tier=0;
 struct { bool cameraEnabled=true; } g_remote_settings;
 enum class SetupResult { Idle,Pending,Accepted,Failed };
 bool g_setup_capture_pending=false,g_cam_calibration_pending=false,g_cam_query_pending=false;

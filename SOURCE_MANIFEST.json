@@ -1,21 +1,23 @@
 {
-  "source_date": "2026-11-27",
-  "feature": "owner activation, room alerts, tracked AP camera preview and sensor recalibration",
-  "private_config_excluded": true,
-  "sha256": {
-    "ESP32-CAM-FINAL/PREVENTA_ESP32_CAM/PREVENTA_ESP32_CAM.ino": "a3d495e12e2cb420a96345fb9403b17e65f7b5b12ba938420ae533ad079c2963",
-    "ESP32-CAM-FINAL/PREVENTA_ESP32_CAM/camera_transport.h": "ae160a32b35281f229aaa2112a672d630c70a2f0d074d0109cb0427b7a488afd",
-    "ESP32-CAM-FINAL/PREVENTA_ESP32_CAM/model.h": "4ddffa60bea3a202a339249fa1422f7b92cfb73c62f741417325db14906a7127",
-    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/PREVENTA_ESP32_Main.ino": "f22e6956e14910eb0a0e596fdba3ae26395f6700d86137daedc5b38c6095f677",
+  "release": "post-defense-20261129",
+  "source_sha256": {
+    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/owner_alerts.h": "2e2ea8a3c8cdf5885b5054095a7cd7247802bacee3d53902582b8b96da3486a6",
     "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/alarm_hush.h": "0d49eb3d33e13bd744d4652ee12e9331409d32f468fb547ee63138983a6f8535",
     "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/camera_transport.h": "ae160a32b35281f229aaa2112a672d630c70a2f0d074d0109cb0427b7a488afd",
-    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/owner_alerts.h": "2e2ea8a3c8cdf5885b5054095a7cd7247802bacee3d53902582b8b96da3486a6",
-    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/remote_config.h": "0dfcdd7f3fd312ff08ebce31e6e14aaaf11e16bcff976ebe651a193614a59b3c",
+    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/PREVENTA_ESP32_Main.ino": "7bb04823f51639c13a435bb4e6dc5838f60ce438c1ef2670696ac9bc965b17e8",
+    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/current_measurement.h": "45c8732bc244677666844a1e3fb6d5b9a34b5f28647e8644523f28c93bd3ac14",
+    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/vision_policy.h": "1c3f44bffc4f6780d39ef78839fb412d975cda4bf94431eb9aecc2a34a31e6cf",
+    "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/remote_config.h": "c68c4b5cfca3e922bb8be92032896d6b8a8a3d9954bab974814b93929e77fab2",
     "ESP32-MAIN-FINAL/PREVENTA_ESP32_Main/secrets.example.h": "d132ad6c9edc3ccd911c233faa003326dd458080668672b944dda04afd87c985",
-    "firmware_tests/ap_capture_preview_test.cjs": "ff554dd39021ed23a8209f3ac3868dc70784ac7cc21091ea72b6cd6dd7315a73",
+    "ESP32-CAM-FINAL/PREVENTA_ESP32_CAM/camera_transport.h": "ae160a32b35281f229aaa2112a672d630c70a2f0d074d0109cb0427b7a488afd",
+    "ESP32-CAM-FINAL/PREVENTA_ESP32_CAM/PREVENTA_ESP32_CAM.ino": "a450e2f7a28443cfbda03ce1eaadcc958da80e25450dcfff674acb74c6f47e88",
+    "ESP32-CAM-FINAL/PREVENTA_ESP32_CAM/model.h": "4ddffa60bea3a202a339249fa1422f7b92cfb73c62f741417325db14906a7127",
+    "firmware_tests/test_owner_activation.py": "9fbba4f762a270a0eec918e0d2a0e37141e9e1587e302dce70375fc7f45e75fc",
+    "firmware_tests/test_current_rms.py": "8a1e152111c90bafe5233949a0f3bb4fb7ce92ddb3c70d19845603fc6123659d",
+    "firmware_tests/ap_setup_test.cjs": "865860db1ec856c1f60cff89c7c446e7aca90a6c72b91c0498244ec5c61cd01e",
+    "firmware_tests/test_local_vision.py": "71fd8e60e944232c45f0d3478ce48317702bad7d46aabbe3c86febaca6203671",
     "firmware_tests/test_alarm_hush.py": "4657f6573e3a6bbfe63c9f33b49f5ef420b9e8954b7e02bce93f4764c0740150",
-    "firmware_tests/test_camera_recovery.py": "1d0730d1b02848e06b0e151c1803ebaacabc3b3f0b0a7d4c8dc2c0d02bdbce1f",
-    "firmware_tests/test_capture_freshness.py": "6c3034c3d51f5961557ac906e91d7a41832e511ba8abc6169bbca8740c84c366",
-    "firmware_tests/test_owner_activation.py": "9fbba4f762a270a0eec918e0d2a0e37141e9e1587e302dce70375fc7f45e75fc"
+    "firmware_tests/test_camera_recovery.py": "9893b14f3270786b99a8b70ad28d05725b019b0b3d381692a5687c2d9d9a1e29",
+    "firmware_tests/test_capture_freshness.py": "6c3034c3d51f5961557ac906e91d7a41832e511ba8abc6169bbca8740c84c366"
   }
 }

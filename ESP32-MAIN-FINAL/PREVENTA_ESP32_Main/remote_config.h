@@ -52,6 +52,7 @@ struct RemoteSettings {
     float humidityAdvisory = NAN;
     unsigned int reportIntervalSec = 2;
     bool cameraEnabled = true;
+    int acsVariant = 0;
 };
 
 inline bool validVersion(const char* version) {
@@ -77,7 +78,7 @@ inline bool readThreshold(JsonVariantConst value, float minimum, float maximum, 
 inline bool parseRemoteSettings(JsonObjectConst doc, const char* deviceId, RemoteSettings& setting) {
     if (strcmp(doc["device_id"] | "", deviceId) != 0) return false;
     const char* state = doc["activation_state"] | "";
-    if (strcmp(state, "unclaimed") && strcmp(state, "pending") && strcmp(state, "active")) return false;
+    if (strcmp(state, "unclaimed") && strcmp(state, "pending") && strcmp(state, "active") && strcmp(state, "handover")) return false;
     const char* generation = doc["activation_generation"] | "";
     if (strlen(generation) != 36 || strspn(generation, "0123456789abcdef-") != 36) return false;
     const char* name = doc["name"] | "";
@@ -107,6 +108,11 @@ inline bool parseRemoteSettings(JsonObjectConst doc, const char* deviceId, Remot
         || !readThreshold(doc["current_threshold"], 0.1f, 8, setting.currentAdvisory)
         || !readThreshold(doc["humidity_threshold"], 1, 100, setting.humidityAdvisory)) {
         return false;
+    }
+    if (!doc["acs_variant"].isNull()) {
+        const int variant = doc["acs_variant"] | 0;
+        if (variant != 5 && variant != 20 && variant != 30) return false;
+        setting.acsVariant = variant;
     }
     setting.cameraEnabled = doc["camera_enabled"].as<bool>();
     strcpy(setting.version, version);

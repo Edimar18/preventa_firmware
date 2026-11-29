@@ -18,12 +18,12 @@
  *                              │                                         │
  *                    relay / buzzer / tier LEDs                A7670C SMS (Tier ≥ 3)
  *
- * ASYNCHRONOUS NON-BLOCKING CAMERA & IMAGE UPLOAD PIPELINE:
- *   • Main sends "PREDICT" to ESP32-CAM and continues its 2.0-second sensor loop.
- *   • When CAM finishes TFLite inference, it streams the prediction AND the
- *     JPEG image frame over UART to Main.
- *   • Main immediately updates the fusion engine and uploads the image to
- *     POST /api/v1/captures/ so every capture is preserved in the dashboard.
+ * LOCAL VISION AND ALERT IMAGES:
+ *   CAM performs a local watch on a 2-second scheduling target; UART carries
+ *   only scores for normal frames. Main confirms 3 of 5 fresh >=80% positives.
+ *   Visual-only confirmation sets a Tier 3 warning, not an automatic Tier 5.
+ *   Only a Tier 3+ reading acknowledged by the backend permits an alert image.
+ *   At most three requested alert frames are attempted per warning incident.
  *
  * CLIENT PAIRING & PROVISIONING:
  *   • Wi-Fi SoftAP + Captive Portal: "PREVENTA-Setup" (IP 192.168.4.1).
@@ -38,6 +38,8 @@
 #include "alarm_hush.h"
 #include "owner_alerts.h"
 #include "camera_transport.h"
+#include "vision_policy.h"
+#include "current_measurement.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -70,6 +72,7 @@ char g_wifi_pass[64];
 char g_backend_host[64];
 char g_device_id[64];
 char g_device_key[128];
+char g_setup_password[64] = PREVENTA_SETUP_PASSWORD;
 
 String g_backend_readings_url;
 String g_backend_captures_url;
@@ -80,13 +83,13 @@ String g_backend_activation_url;
 std::atomic<bool> g_owner_active{false};
 bool g_activation_ack_requested = false;
 bool g_pairing_publish_pending = false;
-char g_pairing_code[7] = {};
+char g_pairing_code[33] = {};
 unsigned long g_pairing_started_ms = 0;
 
 struct ConfigFetchRequest {
     bool publishPairing = false;
     bool acknowledge = false;
-    char pairingCode[7] = {};
+    char pairingCode[33] = {};
     char version[65] = {};
     char generation[37] = {};
 };
@@ -99,7 +102,7 @@ struct ConfigDownload {
     char body[2049];
     int statusCode = 0;
     bool pairingPublished = false;
-    char pairingCode[7] = {};
+    char pairingCode[33] = {};
 };
 QueueHandle_t g_config_downloads = nullptr;
 bool g_config_fetch_running = false;
@@ -125,6 +128,7 @@ DNSServer dnsServer;
 Preferences preferences;
 
 bool g_portal_active = false;
+bool g_wifi_connect_requested = false;
 bool g_portal_dns_running = false;
 unsigned long g_portal_start_ms = 0;
 const unsigned long PORTAL_AUTO_EXIT_TIMEOUT_MS = 5UL * 60UL * 1000UL;
@@ -194,6 +198,14 @@ bool          g_cam_sensor_fault     = false;
 unsigned long g_cam_ping_started_ms  = 0;
 unsigned long g_cam_last_ping_ms     = 0;
 uint32_t      g_cam_ping_revision    = 0;
+preventa::VisionEvidence g_vision_evidence;
+uint32_t g_cam_alert_request_id = 0;
+bool g_cam_alert_expected = false;
+bool g_cam_alert_stream_verified = false;
+int g_alert_image_peak = 0;
+int g_alert_image_request_tier = 0;
+unsigned int g_alert_image_attempts = 0;
+unsigned long g_last_alert_image_ms = 0;
 int           g_cam_latest_fire_pct  = 0;
 int           g_cam_latest_state     = 0;
 bool          g_cam_image_streaming  = false;
@@ -263,7 +275,10 @@ float g_last_good_hum  = 75.0f;
 
 const float ACS712_NOMINAL_ZERO = 2.5f;
 float ACS712_VZERO             = ACS712_NOMINAL_ZERO;
-constexpr float ACS712_SENSITIVITY = 0.185f;
+float ACS712_SENSITIVITY = 0.185f; // Unknown variant retains the legacy factory assumption.
+float g_acs_noise_v = 0.0f;
+float g_acs_candidate_noise_v = 0.0f;
+float g_measured_current_rms = 0.0f;
 
 enum class AcsZeroResult { Ok, OutOfRange, Unstable, SaveFailed };
 
@@ -624,6 +639,7 @@ void setup() {
     selfDiagnose();
     updateStatusLEDs();
 
+    if (WiFi.status() != WL_CONNECTED && (!g_wifi_ssid[0] || !g_owner_active.load())) startCaptivePortal();
     g_last_sample_ms = millis();
     Serial.println("=== Initialization complete — active monitoring started ===\n");
 }
@@ -653,9 +669,8 @@ void loop() {
     // 3. Captive Portal Mode Handler
     if (g_portal_active) {
         handleCaptivePortal();
-    } else {
-        maintainWiFi();
     }
+    maintainWiFi(); // AP+station setup also attempts the newly saved network.
 
     // 4. Continuously parse incoming prediction & image stream from ESP32-CAM
     processCamSerial();
@@ -784,6 +799,7 @@ void failCameraRequest(const char* reason) {
         strlcpy(g_setup_cam_calibration_message, reason, sizeof(g_setup_cam_calibration_message));
     }
     g_setup_capture_pending = false;
+    g_cam_alert_expected = false;
     g_cam_calibration_pending = false;
     g_cam_query_pending = false;
     g_cam_image_streaming = false;
@@ -796,6 +812,7 @@ bool requestCameraRecalibration() {
     if (!g_remote_settings.cameraEnabled || g_cam_calibration_pending) return false;
     if (g_cam_query_pending || g_cam_image_streaming) failCameraRequest("Capture canceled for camera recalibration.");
     clearSetupPreview();
+    g_vision_evidence.clear();
     g_setup_capture_result = SetupResult::Idle;
     g_setup_capture_message[0] = 0;
     g_cam_request_id = esp_random();
@@ -880,7 +897,8 @@ void processCamSerial() {
                         const bool isJpeg = img_len >= 4 && img_buf[0] == 0xFF && img_buf[1] == 0xD8
                             && img_buf[img_len - 2] == 0xFF && img_buf[img_len - 1] == 0xD9;
                         if (isJpeg && !previewFrame && !g_setup_capture_pending && !g_cam_calibration_pending) {
-                            uploadCaptureToBackend(img_buf, img_len, img_conf);
+                            if (g_cam_alert_expected && g_cam_alert_stream_verified && g_ui_tier >= 3 && g_last_uploaded_tier >= 3
+                                    && uploadCaptureToBackend(img_buf, img_len, img_conf)) g_alert_image_peak = max(g_alert_image_peak, g_alert_image_request_tier);
                         }
                     }
                     free(img_buf);
@@ -905,7 +923,24 @@ void processCamSerial() {
         line.trim();
         unsigned long token = 0, checksum = 0;
         char extra = 0;
-        if (sscanf(line.c_str(), "CAPTURE_BEGIN:%lu%c", &token, &extra) == 1) {
+        unsigned long frameId = 0, inferenceMs = 0;
+        int visionFire = -1, visionNoFire = -1;
+        if (sscanf(line.c_str(), "VISION:%lu,%d,%d,%lu%c", &frameId, &visionFire, &visionNoFire, &inferenceMs, &extra) == 4) {
+            if (g_remote_settings.cameraEnabled && !g_standby_active && visionNoFire >= 0 && visionNoFire <= 100
+                    && g_vision_evidence.observe(millis(), frameId, visionFire)) {
+                g_cam_latest_fire_pct = visionFire;
+                g_cam_latest_state = g_vision_evidence.state(millis());
+                g_cam_present = true; g_cam_sensor_fault = false; ++g_cam_reply_revision;
+            }
+        } else if (line.startsWith("VISION_ERROR:")) {
+            g_vision_evidence.clear(); g_cam_latest_state = 0; g_cam_sensor_fault = true;
+        } else if (sscanf(line.c_str(), "ALERT_BEGIN:%lu%c", &token, &extra) == 1) {
+            if (g_cam_alert_expected && token == g_cam_alert_request_id) { previewFrame = false; g_cam_alert_stream_verified = true; }
+            else { previewFrame = true; g_cam_alert_stream_verified = false; } // Discard unsolicited/late image bytes.
+        } else if (sscanf(line.c_str(), "ALERT_END:%lu%c", &token, &extra) == 1
+                || sscanf(line.c_str(), "ALERT_ERROR:%lu%c", &token, &extra) == 1) {
+            if (g_cam_alert_expected && token == g_cam_alert_request_id) { g_cam_alert_expected = false; finishCameraRequest(); }
+        } else if (sscanf(line.c_str(), "CAPTURE_BEGIN:%lu%c", &token, &extra) == 1) {
             previewFrame = true;
             g_cam_active_preview_id = g_setup_capture_pending && token == g_cam_request_id ? token : 0;
             if (g_cam_active_preview_id) {
@@ -937,7 +972,7 @@ void processCamSerial() {
                 if (line.endsWith(",OK")) {
                     g_cam_calibration_pending = false;
                     g_setup_cam_calibration_result = SetupResult::Accepted;
-                    strlcpy(g_setup_cam_calibration_message, "Camera recalibrated. Capture a new image to check it.", sizeof(g_setup_cam_calibration_message));
+                    strlcpy(g_setup_cam_calibration_message, "Camera adjusted. Local visual monitoring has resumed.", sizeof(g_setup_cam_calibration_message));
                     g_cam_present = true;
                     g_cam_sensor_fault = false;
                     ++g_cam_reply_revision;
@@ -960,7 +995,7 @@ void processCamSerial() {
                     strlcpy(g_setup_capture_message, "Inference received; transferring the 96 x 96 model input...", sizeof(g_setup_capture_message));
                 } else if (!previewFrame && g_cam_query_pending && !g_cam_calibration_pending && !g_setup_capture_pending) {
                     g_cam_latest_fire_pct = fire;
-                    g_cam_latest_state = cameraStateForScore(fire);
+                    g_cam_latest_state = g_vision_evidence.state(millis());
                 }
                 g_cam_present = true;
                 Serial.printf("[CAM] Inference: Fire=%d%%, NoFire=%d%%\n", fire, noFire);
@@ -968,7 +1003,7 @@ void processCamSerial() {
         } else if (line.startsWith("PREDICT_ERROR:")) {
             if (!g_setup_capture_pending && !g_cam_calibration_pending) failCameraRequest("Live camera inference failed.");
         } else if (line.startsWith("FIRE:")) {
-            previewFrame = false;
+            // A FIRE line belongs to an explicitly requested alert image only.
             img_conf = atof(line.substring(5).c_str());
         } else if (line.startsWith("IMG:") || line.startsWith("MODEL_INPUT:")) {
             const bool modelInput = line.startsWith("MODEL_INPUT:");
@@ -982,13 +1017,13 @@ void processCamSerial() {
                 readingModelInput = modelInput;
                 const bool needsBuffer = modelInput
                     ? g_setup_capture_pending && g_portal_active && g_cam_active_preview_id == g_cam_request_id && img_len == kModelInputBmpBytes
-                    : !previewFrame && !g_setup_capture_pending && !g_cam_calibration_pending && img_len <= 96 * 1024;
+                    : g_cam_alert_expected && g_cam_alert_stream_verified && !previewFrame && !g_setup_capture_pending && !g_cam_calibration_pending && img_len <= 96 * 1024;
                 if (g_remote_settings.cameraEnabled && needsBuffer) img_buf = static_cast<uint8_t*>(malloc(img_len));
                 img_last_byte_ms = millis();
                 reading_img = g_cam_image_streaming = true;
             } else failCameraRequest("Invalid camera frame length. Recalibrate the camera and retry.");
         } else if (line == "PONG" || line == "CAM_READY:1" || line.startsWith("TEST_CAPTURE") || line == "STANDBY_OK") {
-            if (line == "CAM_READY:1") g_cam_sensor_fault = false;
+            if (line == "CAM_READY:1") { g_cam_sensor_fault = false; g_vision_evidence.clear(); }
             g_cam_present = !g_cam_sensor_fault;
             ++g_cam_reply_revision;
             if (line == "CAM_READY:1" && g_cam_query_pending) failCameraRequest("Camera restarted during the request. Retry capture.");
@@ -1098,6 +1133,7 @@ bool beginBackendRequest(HTTPClient& http, WiFiClientSecure& client, const Strin
 
 void applyCameraSetting() {
     if (!g_remote_settings.cameraEnabled) {
+        g_vision_evidence.clear();
         g_cam_latest_state = 0;
         g_cam_latest_fire_pct = 0;
         g_camera_state_prev = 0;
@@ -1116,9 +1152,14 @@ void loadRemoteSettings() {
     if (!deserializeJson(doc, cached)
         && strcmp(doc["_origin"] | "", CLOUD_HTTPS_ORIGIN) == 0
         && parseRemoteSettings(doc.as<JsonObjectConst>(), g_device_id, settings)) {
+        const char* storedKey = doc["_operational_key"] | "";
+        const char* storedAp = doc["_setup_password"] | "";
+        if (strlen(storedKey) >= 32 && strlen(storedKey) < sizeof(g_device_key)) strlcpy(g_device_key, storedKey, sizeof(g_device_key));
+        if (strlen(storedAp) >= 8 && strlen(storedAp) < sizeof(g_setup_password)) strlcpy(g_setup_password, storedAp, sizeof(g_setup_password));
+        ACS712_SENSITIVITY = settings.acsVariant == 20 ? .100f : settings.acsVariant == 30 ? .066f : .185f;
         storeOwnerSettings(settings);
         g_owner_active.store(strcmp(settings.activationState, "active") == 0);
-        g_activation_ack_requested = strcmp(settings.activationState, "pending") == 0;
+        g_activation_ack_requested = strcmp(settings.activationState, "pending") == 0 || strcmp(settings.activationState, "handover") == 0;
         applyCameraSetting();
     }
 }
@@ -1136,12 +1177,17 @@ void fetchRemoteSettings(void* parameter) {
         if (beginBackendRequest(http, client, url)) {
             http.addHeader("X-Device-Id", g_device_id);
             http.addHeader("X-Device-Key", g_device_key);
-            if (request.acknowledge || request.publishPairing) {
+            if (true) { // Version/capabilities and local Wi-Fi details travel only over authenticated TLS.
                 JsonDocument body;
                 if (request.acknowledge) {
                     body["config_version"] = request.version;
                     body["activation_generation"] = request.generation;
-                } else body["pairing_code"] = request.pairingCode;
+                } else {
+                    if (request.publishPairing) body["window_id"] = request.pairingCode;
+                    body["protocol_version"] = 2;
+                    body["setup_ssid"] = AP_SSID;
+                    body["setup_password"] = g_setup_password;
+                }
                 String encoded;
                 serializeJson(body, encoded);
                 http.addHeader("Content-Type", "application/json");
@@ -1168,7 +1214,6 @@ void pollRemoteSettings() {
         g_config_fetch_running = false;
         if (download.pairingPublished && strcmp(download.pairingCode, g_pairing_code) == 0) {
             g_pairing_publish_pending = false;
-            g_pairing_started_ms = millis();
         }
         if (download.statusCode == 401 || download.statusCode == 403) {
             // Explicit server refusal differs from an offline/network failure.
@@ -1179,13 +1224,36 @@ void pollRemoteSettings() {
             refused.smsRecipient[0] = 0;
             storeOwnerSettings(refused);
             g_activation_ack_requested = false;
-            if (preferences.begin("preventa", false)) { preferences.remove("remote_cfg"); preferences.end(); }
+            // Preserve rotated credentials on refusal; never restore the factory
+            // key on reboot. Persist only a disabled owner state.
+            if (preferences.begin("preventa", false)) {
+                JsonDocument disabled;
+                const String previous = preferences.getString("remote_cfg", "");
+                if (!deserializeJson(disabled, previous)) {
+                    disabled["activation_state"] = "unclaimed"; disabled["sms_recipient"] = nullptr;
+                    disabled["name"] = ""; disabled["location"] = "";
+                    disabled["_operational_key"] = g_device_key; disabled["_setup_password"] = g_setup_password;
+                    String saved; serializeJson(disabled, saved); preferences.putString("remote_cfg", saved);
+                }
+                preferences.end();
+            }
         }
         if (download.statusCode == 409) { g_activation_ack_requested = false; g_pairing_publish_pending = false; }
         JsonDocument doc;
         RemoteSettings settings;
         if (download.body[0] && !deserializeJson(doc, download.body)
                 && parseRemoteSettings(doc.as<JsonObjectConst>(), g_device_id, settings)) {
+            const bool handover = strcmp(settings.activationState, "handover") == 0;
+            const char* nextKey = doc["next_device_key"] | "";
+            const char* nextAp = doc["next_setup_password"] | "";
+            if (handover) {
+                // Stop external communication before persisting the atomic handover snapshot.
+                g_owner_active.store(false);
+                if (strlen(nextKey) < 32 || strlen(nextKey) >= sizeof(g_device_key)
+                        || strlen(nextAp) < 8 || strlen(nextAp) >= sizeof(g_setup_password)) return;
+            }
+            doc["_operational_key"] = handover ? nextKey : g_device_key;
+            doc["_setup_password"] = handover ? nextAp : g_setup_password;
             doc["_origin"] = CLOUD_HTTPS_ORIGIN;
             String cached;
             serializeJson(doc, cached);
@@ -1198,9 +1266,23 @@ void pollRemoteSettings() {
                 const bool changed = strcmp(g_remote_settings.version, settings.version) != 0;
                 const bool previously_active = g_owner_active.load();
                 const bool camera_changed = settings.cameraEnabled != g_remote_settings.cameraEnabled;
+                if (strcmp(settings.activationGeneration, g_remote_settings.activationGeneration) != 0) {
+                    g_deferred_reading_payload = "";
+                    clearSetupPreview();
+                    g_cam_alert_expected = false;
+                    g_alert_image_attempts = 0; g_alert_image_peak = 0;
+                    g_sms_peak_tier = 0;
+                }
+                const bool passwordChanged = strcmp(g_setup_password, doc["_setup_password"] | "") != 0;
+                strlcpy(g_device_key, doc["_operational_key"] | g_device_key, sizeof(g_device_key));
+                strlcpy(g_setup_password, doc["_setup_password"] | g_setup_password, sizeof(g_setup_password));
+                if (passwordChanged && g_portal_active) {
+                    WiFi.softAPdisconnect(false); WiFi.softAPConfig(apIP, apIP, netMsk); WiFi.softAP(AP_SSID, g_setup_password);
+                }
+                ACS712_SENSITIVITY = settings.acsVariant == 20 ? .100f : settings.acsVariant == 30 ? .066f : .185f;
                 storeOwnerSettings(settings);
                 g_owner_active.store(strcmp(settings.activationState, "active") == 0);
-                g_activation_ack_requested = strcmp(settings.activationState, "pending") == 0;
+                g_activation_ack_requested = strcmp(settings.activationState, "pending") == 0 || strcmp(settings.activationState, "handover") == 0;
                 if (camera_changed) applyCameraSetting();
                 if (changed || previously_active != g_owner_active.load()) {
                     g_last_uploaded_tier = -1;
@@ -1217,7 +1299,7 @@ void pollRemoteSettings() {
     }
     g_config_connected = connected;
     if (!connected || g_config_fetch_running || time(nullptr) < 1704067200) return;
-    const unsigned long interval = g_owner_active.load() ? 60000UL : 5000UL;
+    const unsigned long interval = g_owner_active.load() ? 15000UL : 5000UL;
     if (millis() - g_last_config_fetch_ms < interval) return;
     auto* request = new ConfigFetchRequest;
     if (!request) return;
@@ -1243,16 +1325,14 @@ const char* testSmsRecipient() {
 void startCaptivePortal() {
     if (g_portal_active) return;
     g_cam_last_ping_ms = millis() - 10000UL;
-    if (!g_owner_active.load()) {
-        snprintf(g_pairing_code, sizeof(g_pairing_code), "%06lu", (unsigned long)(esp_random() % 1000000UL));
-        g_pairing_started_ms = millis();
-        g_pairing_publish_pending = true;
-        g_last_config_fetch_ms = millis() - 60000UL;
-    }
+    for (int i = 0; i < 4; ++i) snprintf(g_pairing_code + i * 8, 9, "%08lx", static_cast<unsigned long>(esp_random()));
+    g_pairing_started_ms = millis();
+    g_pairing_publish_pending = true;
+    g_last_config_fetch_ms = millis() - 60000UL;
     Serial.printf("\n[Portal] Starting protected setup AP: '%s'...\n", AP_SSID);
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAPConfig(apIP, apIP, netMsk);
-    WiFi.softAP(AP_SSID, PREVENTA_SETUP_PASSWORD);
+    WiFi.softAP(AP_SSID, g_setup_password);
 
     if (WiFi.status() != WL_CONNECTED && g_wifi_ssid[0]) {
         WiFi.begin(g_wifi_ssid, g_wifi_pass);
@@ -1272,6 +1352,7 @@ void stopCaptivePortal() {
     webServer.stop();
     clearTierTest();
     clearSetupPreview();
+    g_vision_evidence.clear();
     g_setup_capture_result = SetupResult::Idle;
     WiFi.softAPdisconnect(true);
     Serial.println("[Portal] SoftAP stopped. Reconnecting to station Wi-Fi...");
@@ -1315,532 +1396,105 @@ String escapeSetupHtml(String text) {
     return text;
 }
 
+bool setupMutationAllowed() {
+    if (!g_portal_active || webServer.header("X-Preventa-Setup") != "1") {
+        webServer.send(403, "application/json", "{\"message\":\"Open the protected device setup page.\"}"); return false;
+    }
+    g_portal_start_ms = millis();
+    return true;
+}
+
+bool setupCalibrationAllowed() {
+    if (g_ui_tier >= 3 || g_tier_test_override > 0) {
+        webServer.send(409, "application/json", "{\"message\":\"Resolve the active warning before calibration.\"}"); return false;
+    }
+    return true;
+}
+
 void setupWebServer() {
     static bool registered = false;
-    if (registered) {
-        webServer.begin();
-        return;
-    }
+    if (registered) { webServer.begin(); return; }
     registered = true;
-    const char* headerKeys[] = {"X-Preventa-Setup"};
-    webServer.collectHeaders(headerKeys, 1);
+    const char* headers[] = {"X-Preventa-Setup"};
+    webServer.collectHeaders(headers, 1);
     webServer.on("/", HTTP_GET, []() {
-        int n = WiFi.scanNetworks();
-        String wifiOptions = "";
-        for (int i = 0; i < n; ++i) {
-            const String ssid = escapeSetupHtml(WiFi.SSID(i));
-            wifiOptions += "<option value='" + ssid + "'>" + ssid + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
-        }
-
-        String html = "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>PREVENTA Setup & Diagnostics</title>"
-"<style>"
-"body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:#121212;color:#eee;margin:0;padding:12px}"
-".wrap{max-width:480px;margin:auto}"
-"h2{color:#ff5252;margin:8px 0;text-align:center;font-size:22px}"
-".sub{color:#888;text-align:center;font-size:12px;margin-bottom:14px}"
-".card{background:#1e1e1e;border:1px solid #333;border-radius:10px;padding:14px;margin-bottom:12px;box-shadow:0 4px 12px rgba(0,0,0,0.4)}"
-"h3{color:#ff8a80;margin:0 0 10px;font-size:15px;border-bottom:1px solid #2a2a2a;padding-bottom:6px}"
-"label{display:block;margin:8px 0 3px;font-size:12px;color:#aaa}"
-"input,select{width:100%;box-sizing:border-box;padding:9px;border:1px solid #444;background:#2a2a2a;color:#fff;border-radius:6px;font-size:14px}"
-".btn{width:100%;box-sizing:border-box;background:#ff5252;color:#fff;border:none;padding:10px;border-radius:6px;font-size:13px;font-weight:bold;margin-top:8px;cursor:pointer}"
-".btn:hover{background:#ff7b7b}"
-".btn-sec{background:#37474f}.btn-sec:hover{background:#455a64}"
-".btn-warn{background:#f57c00}.btn-warn:hover{background:#fb8c00}"
-".btn-dang{background:#d32f2f}.btn-dang:hover{background:#e53935}"
-".btn-succ{background:#2e7d32}.btn-succ:hover{background:#388e3c}"
-".grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}"
-".grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}"
-".grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:4px}"
-".box{background:#252525;border-radius:6px;padding:8px;text-align:center}"
-".box .val{font-size:17px;font-weight:bold;color:#4caf50}"
-".box .lbl{font-size:10px;color:#888;margin-top:2px}"
-".status-msg{padding:8px;border-radius:6px;font-size:12px;text-align:center;margin-top:8px;display:none}"
-"</style></head><body>"
-"<div class='wrap'>"
-"<h2>🔥 PREVENTA Setup</h2>"
-"<div class='sub'>IoT Fire Detection Appliance Management</div>"
-"<div class='card'><h3>Owner activation</h3><p id='owner_state'>Checking device state...</p><p>Device: <strong id='owner_device'></strong></p><p>Location: <span id='owner_location'>Not set</span></p><p>Pairing code: <strong id='owner_pin'></strong> <span id='owner_pin_time'></span></p><button type='button' class='btn btn-sec' onclick='renewPairing(this)'>New pairing code</button><p>Save home Wi-Fi first. Note the code, reconnect your phone to the internet, then open owner setup and scan the activation card.</p><a href='https://preventa.duckdns.org/setup/' target='_blank' rel='noreferrer' style='color:#ffaaaa'>Open secure owner setup</a><p>Local monitoring stays active. SMS and cloud alerts require completed activation.</p></div>"
-
-// 1. Wi-Fi Provisioning Card (Device ID, Key, Host locked / hidden)
-"<div class='card'>"
-"<h3>📶 Wi-Fi Provisioning</h3>"
-"<form action='/save' method='POST'>"
-"<label>Select Home 2.4 GHz Network</label>"
-"<select name='ssid'>" + wifiOptions + "<option value='other'>-- Other / Hidden SSID --</option></select>"
-"<label>Wi-Fi Password</label>"
-"<input type='password' id='pwd' name='pass' placeholder='Enter Wi-Fi password' required>"
-"<div style='margin-top:6px;font-size:12px;'><label style='display:inline;'><input type='checkbox' style='width:auto;' onclick='togglePwd()'> Show password</label></div>"
-"<button type='submit' class='btn'>Save & Connect</button>"
-"</form>"
-"<div style='font-size:11px;color:#777;margin-top:8px;text-align:center;'>Device ID & Cloud Server are pre-configured to your PREVENTA account.</div>"
-"</div>"
-
-// 2. Live Sensor Telemetry Card
-"<div class='card'>"
-"<h3>📊 Live Sensor Telemetry</h3>"
-"<div class='grid2' style='margin-bottom:8px;'>"
-"<div class='box'><div class='val' id='v_ppm'>--</div><div class='lbl'>MQ-7 (ppm)</div></div>"
-"<div class='box'><div class='val' id='v_curr'>--</div><div class='lbl'>ACS712 Current (A)</div></div>"
-"</div>"
-"<div class='grid3'>"
-"<div class='box'><div class='val' id='v_temp'>--</div><div class='lbl'>Temp (°C)</div></div>"
-"<div class='box'><div class='val' id='v_hum'>--</div><div class='lbl'>Humidity (%)</div></div>"
-"<div class='box'><div class='val' id='v_tier'>0</div><div class='lbl'>Active Tier</div></div>"
-"</div>"
-"<div style='font-size:11px;color:#aaa;margin-top:8px;text-align:center;' id='v_cam'>Camera Link: Checking...</div>"
-"<div id='v_hush' style='font-size:12px;margin-top:8px' aria-live='polite'></div>"
-"<p>Short press: standby below Tier 3; at Tier 3 or higher, hush the buzzer for 2 minutes. A higher tier cancels the hush. Hold 3 seconds for setup.</p>"
-"<p>Start the same 30-sample baseline calibration as the Serial calibrate command. Keep the area clear of smoke and let the sensors settle.</p>"
-"<button type='button' class='btn btn-sec' onclick='calibrateBaseline(this)'>Calibrate Sensor Baselines</button>"
-"<div id='baseline_stat' style='font-size:12px;margin-top:6px' aria-live='polite'></div>"
-"<p>For zero calibration, use your normal power source and unplug every load from the monitored outlet. Keep the mains enclosure closed.</p>"
-"<button type='button' class='btn btn-sec' onclick='calibrateCurrent(this)'>Calibrate ACS712 Zero</button>"
-"<div id='acs_stat' class='status-msg' aria-live='polite'></div>"
-"<p>Camera recalibration restarts the sensor and refreshes auto exposure/white balance. It does not retrain the model.</p>"
-"<button type='button' id='camera_calibrate_button' class='btn btn-sec' onclick='recalibrateCamera(this)'>Recalibrate ESP32-CAM</button>"
-"<div id='camera_calibrate_stat' style='font-size:12px;margin-top:6px' aria-live='polite'></div>"
-"<button type='button' id='capture_button' class='btn btn-sec' onclick='captureImage(this)'>Capture Image</button>"
-"<div id='capture_stat' style='font-size:12px;margin-top:6px' aria-live='polite'></div>"
-"<p>Model input: the central 96 × 96 pixels used for this prediction, enlarged for inspection.</p>"
-"<figure hidden style='margin:8px 0 0'><img id='setup_model_input' alt='Exact 96 by 96 model input used for this prediction' width='96' height='96' style='display:block;width:100%;height:auto;max-width:384px;image-rendering:pixelated'><figcaption>Model input (96 × 96) — same capture as the scores below</figcaption></figure>"
-"<div id='capture_inference' hidden style='font-size:13px;line-height:1.6;margin-top:6px;white-space:pre-line' aria-live='polite'></div>"
-"</div>"
-
-// 3. Tier Tester Simulation Card (Tiers 1-5)
-"<div class='card'>"
-"<h3>🧪 Alert Tier Tester</h3>"
-"<p>Tiers 3 to 5 request a camera preview and send messages marked TEST. Tier 4 starts the siren. Tier 5 starts the siren and cuts the relay. Use an unloaded outlet for relay tests.</p>"
-"<label><input type='checkbox' id='tier4_cut' style='width:auto'> Test Tier 4 electrical relay cutoff</label>"
-"<div class='grid5'>"
-"<button type='button' class='btn btn-sec' onclick='testTier(1)'>Tier 1</button>"
-"<button type='button' class='btn btn-sec' onclick='testTier(2)'>Tier 2</button>"
-"<button type='button' class='btn btn-warn' onclick='testTier(3)'>Tier 3</button>"
-"<button type='button' class='btn btn-dang' onclick='testTier(4)'>Tier 4</button>"
-"<button type='button' class='btn btn-dang' onclick='testTier(5)'>Tier 5</button>"
-"</div>"
-"<button type='button' class='btn btn-succ' style='margin-top:6px;' onclick='testTier(0)'>✓ Clear Test (Reset to Normal)</button>"
-"<div id='tier_msg' class='status-msg'></div>"
-"<div id='tier_delivery' style='font-size:12px;margin-top:6px' aria-live='polite'></div>"
-"</div>"
-
-// 4. Actuator & Mains Relay Test Card
-"<div class='card'>"
-"<h3>⚡ Appliance Relay Cutoff Test</h3>"
-"<div class='grid2'>"
-"<button type='button' class='btn btn-warn' onclick='relayAct(\"test\")'>Timed Cut (5s)</button>"
-"<button type='button' class='btn btn-dang' onclick='relayAct(\"cut\")'>Emergency Cut</button>"
-"</div>"
-"<button type='button' class='btn btn-succ' onclick='relayAct(\"restore\")'>Restore (Clear Manual Cut)</button>"
-"<div id='relay_msg' class='status-msg'></div>"
-"</div>"
-
-// 5. Cellular Modem & SMS Test Card
-"<div class='card'>"
-"<h3>📱 Cellular SMS Test</h3>"
-"<label>Recipient Phone Number</label>"
-"<input type='tel' id='sms_num' placeholder='Leave blank to use the configured or default number'>"
-"<label>Message Body</label>"
-"<input type='text' id='sms_msg' maxlength='160' placeholder='PREVENTA test message. No emergency action is needed.'>"
-"<button type='button' class='btn btn-sec' onclick='sendSms(this)'>Send Test SMS</button>"
-"<div id='sms_stat' class='status-msg' aria-live='polite'></div>"
-"</div>"
-
-// 6. Exit Setup Mode
-"<div class='card'>"
-"<button type='button' class='btn btn-sec' onclick='exitSetup()'>🚪 Exit Setup Mode & Reconnect</button>"
-"</div>"
-
-"</div>" // wrap
-
-"<script>"
-"function togglePwd(){var x=document.getElementById('pwd');x.type=(x.type==='password')?'text':'password';}"
-"function showMsg(id,txt,col){var e=document.getElementById(id);if(!e)return;e.style.display='block';e.style.background=col;e.innerText=txt;setTimeout(function(){e.style.display='none';},4000);}"
-"const setupResult={idle:'Ready',pending:'Working...',accepted:'Accepted by provider',failed:'Failed',offline:'Needs ESP32 internet access',no_browser:'No registered browser',rate_limited:'Try again in a minute'};"
-"let captureRequesting=false,cameraCalibrating=false,cameraUiError='',captureStartedAt=0,captureEpoch=0,captureRevisionFloor=null,lastPhotoRevision=null,statusRequest=0,statusApplied=0;"
-"async function setupJson(url,options={}){"
-"const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);"
-"try{const response=await fetch(url,{...options,signal:controller.signal});return await response.json();}finally{clearTimeout(timer);}"
-"}"
-"function sensorNumber(value,digits){return Number.isFinite(value)?value.toFixed(digits):'--';}"
-
-"function showCapturePreview(id,visible,path,revision){"
-"const image=document.getElementById(id),figure=image.parentElement;"
-"image.dataset.visible=visible?'1':'0';"
-"if(!visible){figure.hidden=true;image.removeAttribute('src');delete image.dataset.revision;return;}"
-"if(image.dataset.revision===String(revision)){figure.hidden=!image.complete||image.naturalWidth===0;return;}"
-"figure.hidden=true;image.dataset.revision=String(revision);"
-"image.onload=()=>{if(image.dataset.visible==='1')figure.hidden=false;};"
-"image.onerror=()=>{figure.hidden=true;delete image.dataset.revision;};"
-"image.src=path+'?v='+revision;"
-"}"
-"function updateTelemetry(){"
-"const epoch=captureEpoch,request=++statusRequest;"
-"setupJson('/api/status',{cache:'no-store'}).then(d=>{"
-"if(epoch!==captureEpoch||request<statusApplied)return;statusApplied=request;lastPhotoRevision=d.photo_revision;"
-"document.getElementById('v_ppm').innerText=sensorNumber(d.mq7_ppm,0);"
-"document.getElementById('v_curr').innerText=sensorNumber(d.current_a,2);"
-"document.getElementById('v_temp').innerText=sensorNumber(d.temp_c,1);"
-"document.getElementById('v_hum').innerText=sensorNumber(d.humidity,0);"
-"document.getElementById('v_tier').innerText='T' + d.tier;"
-"document.getElementById('owner_state').textContent=d.activation_state==='active'?'Activated. Local and remote features enabled.':d.activation_state==='pending'?'Linked to an owner. Waiting for synchronization.':'Local monitoring active. Owner setup incomplete.';"
-"document.getElementById('owner_device').textContent=d.device_id||'';"
-"document.getElementById('owner_location').textContent=d.location||'Not set';"
-"document.getElementById('owner_pin').textContent=d.pairing_code||'Not available';"
-"document.getElementById('owner_pin_time').textContent=d.pairing_remaining_sec?'('+d.pairing_remaining_sec+'s remaining)':'';"
-"document.getElementById('v_hush').innerText=d.buzzer_hushed?'Buzzer hushed: '+d.hush_remaining_sec+'s remaining. Monitoring and protection active.':(d.buzzer_active?'Buzzer sounding.':'Buzzer idle.');"
-"const cameraStates={ready:'Reply received',no_reply:'No valid reply - check CAM TX to main GPIO21',checking:'Checking return link...',capturing:'Capture requested; awaiting completion',recalibrating:'Camera recalibrating...',sensor_error:'Camera replies, but sensor/model is not ready',disabled:'Disabled in settings'};"
-"document.getElementById('v_cam').innerText='Camera link: '+(cameraStates[d.cam_link_status]||(d.cam_link?'Reply received':'No valid reply'))+' | UART bytes received: '+(d.cam_rx_bytes||0);"
-"document.getElementById('baseline_stat').innerText=d.baseline_samples < d.baseline_target?'Collecting baseline: '+d.baseline_samples+' / '+d.baseline_target:'Sensor baselines ready.';"
-"const browserExpired=captureStartedAt>0&&Date.now()-captureStartedAt>50000;"
-"const pending=!browserExpired&&(captureRequesting||d.capture_result==='pending');"
-"const calibrating=cameraCalibrating||d.camera_calibration_result==='pending';"
-"document.getElementById('camera_calibrate_button').disabled=calibrating;"
-"document.getElementById('camera_calibrate_stat').innerText=cameraUiError||d.camera_calibration_message||'';"
-"const complete=!pending&&!calibrating&&d.capture_result==='accepted'&&(captureRevisionFloor===null||d.photo_revision!==captureRevisionFloor);"
-"document.getElementById('capture_button').disabled=pending||calibrating;"
-"showCapturePreview('setup_model_input',complete&&d.model_input_ready,'/api/model-input.bmp',d.photo_revision);"
-"var details=document.getElementById('capture_inference');details.hidden=!complete;"
-"if(!details.hidden){"
-"const p=d.preview_inference;"
-"if(p){"
-"const winner=p.fire_pct===p.no_fire_pct?'Tie':p.fire_pct>p.no_fire_pct?'Fire':'No fire';"
-"details.innerText='Fire '+p.fire_pct+'%  |  No fire '+p.no_fire_pct+'%\\nTop score: '+winner+'  |  Camera evidence: '+p.camera_state+'\\nCapture request to prediction: '+p.response_ms+' ms';"
-"}else details.innerText='The camera returned no valid prediction scores for this capture.';"
-"}"
-"const captureStatus='Capture #'+d.photo_revision+': '+(d.model_input_ready?'96 x 96 model input ready.':'model input preview unavailable. Update the ESP32-CAM firmware or retry.');"
-"document.getElementById('capture_stat').innerText=browserExpired?'Camera response timed out. Recalibrate the camera and retry.':pending?(d.capture_message||'Capturing a new image...')+' ('+(d.capture_elapsed_sec||0)+'s / 45s)':complete?captureStatus:d.capture_result==='failed'?(d.capture_message||'Camera capture failed. Check the camera link and retry.') :'';"
-"if(complete||d.capture_result==='failed')captureStartedAt=0;"
-"document.getElementById('tier_delivery').innerText=d.test_sms==='idle'&&d.test_push==='idle'?'':'Test SMS: '+setupResult[d.test_sms]+' | Test push: '+setupResult[d.test_push];"
-"}).catch(()=>{if(captureStartedAt&&Date.now()-captureStartedAt>50000){captureRequesting=false;document.getElementById('capture_button').disabled=false;document.getElementById('capture_stat').innerText='Camera status unavailable. Reconnect to device Wi-Fi, then recalibrate and retry.';}});}"
-"setInterval(updateTelemetry,2000);updateTelemetry();"
-"function renewPairing(button){button.disabled=true;fetch('/api/pairing',{method:'POST',headers:{'X-Preventa-Setup':'1'}}).then(r=>r.json()).then(d=>{showMsg('tier_msg',d.message,d.status==='ok'?'#37474f':'#d32f2f');updateTelemetry();}).catch(()=>{}).finally(()=>{button.disabled=false;});}"
-"function calibrateBaseline(button){"
-"if(!confirm('Start baseline calibration in clean air with the monitored outlet unloaded?'))return;"
-"button.disabled=true;fetch('/api/cmd?c=calibrate',{method:'POST'}).then(r=>r.json()).then(d=>{"
-"showMsg('acs_stat',d.message,d.status==='ok'?'#2e7d32':'#d32f2f');updateTelemetry();"
-"}).catch(()=>showMsg('acs_stat','Could not start baseline calibration.','#d32f2f')).finally(()=>{button.disabled=false;});}"
-"function captureImage(button){"
-"if(button.disabled||captureRequesting||cameraCalibrating)return;"
-"captureRequesting=true;button.disabled=true;const epoch=++captureEpoch;captureStartedAt=Date.now();captureRevisionFloor=lastPhotoRevision;"
-"showCapturePreview('setup_model_input',false,'/api/model-input.bmp',0);"
-"document.getElementById('capture_inference').hidden=true;document.getElementById('capture_stat').innerText='Capturing a new image...';"
-"setupJson('/api/capture',{method:'POST',cache:'no-store'}).then(d=>{"
-"if(epoch!==captureEpoch)return;captureRequesting=false;++captureEpoch;"
-"if(d.status==='ok'){if(Number.isInteger(d.previous_photo_revision))captureRevisionFloor=d.previous_photo_revision;}else{captureStartedAt=0;button.disabled=false;alert(d.message);}updateTelemetry();"
-"}).catch(()=>{if(epoch!==captureEpoch)return;captureStartedAt=0;captureRequesting=false;++captureEpoch;button.disabled=false;document.getElementById('capture_stat').innerText='Could not request a capture. Reconnect to device Wi-Fi and retry.';});}"
-"function recalibrateCamera(button){"
-"if(button.disabled||cameraCalibrating||!confirm('Restart the camera sensor and refresh auto exposure/white balance? Any unfinished capture will be canceled.'))return;"
-"cameraCalibrating=true;cameraUiError='';captureRequesting=false;captureStartedAt=0;++captureEpoch;button.disabled=true;"
-"showCapturePreview('setup_model_input',false,'/api/model-input.bmp',0);document.getElementById('capture_inference').hidden=true;"
-"document.getElementById('camera_calibrate_stat').innerText='Requesting camera recalibration...';"
-"setupJson('/api/camera/recalibrate',{method:'POST',headers:{'X-Preventa-Setup':'1'},cache:'no-store'}).then(d=>{"
-"cameraCalibrating=false;if(d.status!=='ok'){cameraUiError=d.message;button.disabled=false;document.getElementById('camera_calibrate_stat').innerText=cameraUiError;}updateTelemetry();"
-"}).catch(()=>{cameraCalibrating=false;button.disabled=false;cameraUiError='Could not request camera recalibration. Check the AP connection and retry.';document.getElementById('camera_calibrate_stat').innerText=cameraUiError;});}"
-"function calibrateCurrent(button){"
-"if(!confirm('Are all appliances unplugged from the monitored outlet?'))return;"
-"button.disabled=true;"
-"fetch('/api/acs712/zero',{method:'POST',body:new URLSearchParams({no_load:'1'})}).then(r=>r.json()).then(d=>{"
-"showMsg('acs_stat',d.message,d.status==='ok'?'#2e7d32':'#d32f2f');if(d.status==='ok')updateTelemetry();"
-"}).catch(()=>showMsg('acs_stat','Could not confirm calibration.','#d32f2f')).finally(()=>{button.disabled=false;});}"
-"function testTier(t){"
-"const electrical=t===4&&document.getElementById('tier4_cut').checked;"
-"if(t>=3&&!confirm('Send Tier '+t+' TEST messages?'+((electrical||t===5)?' This cuts the relay. Confirm the monitored outlet is unloaded.':'')))return;"
-"fetch('/api/test_tier?tier='+t+'&electrical='+(electrical?'1':'0'),{method:'POST',headers:{'X-Preventa-Setup':'1'}}).then(r=>r.json()).then(d=>{"
-"showMsg('tier_msg',d.message,d.status==='ok'?'#37474f':'#d32f2f');updateTelemetry();"
-"}).catch(()=>showMsg('tier_msg','Could not apply the tier test.','#d32f2f'));}"
-"function relayAct(a){"
-"fetch('/api/relay?action='+a,{method:'POST'}).then(r=>{if(!r.ok)throw Error();return r.json();}).then(d=>{"
-"var msg=d.relay_cut?'Relay command: CUT':'Relay command: RELEASE';"
-"if(d.automatic_cut)msg+=' (automatic cutoff active)';"
-"showMsg('relay_msg',msg,d.relay_cut?'#d32f2f':'#2e7d32');"
-"}).catch(()=>showMsg('relay_msg','Could not confirm relay command.','#d32f2f'));}"
-"function sendSms(button){"
-"var number=document.getElementById('sms_num').value;var msg=document.getElementById('sms_msg').value;"
-"button.disabled=true;showMsg('sms_stat','Sending test SMS...','#37474f');"
-"fetch('/api/sms',{method:'POST',body:new URLSearchParams({number,msg})}).then(r=>r.json()).then(d=>{"
-"showMsg('sms_stat',d.message,d.status==='sent'?'#2e7d32':'#d32f2f');"
-"}).catch(()=>showMsg('sms_stat','Could not confirm SMS submission.','#d32f2f')).finally(()=>{button.disabled=false;});}"
-"function exitSetup(){"
-"if(confirm('Exit Setup Mode and reconnect to your Wi-Fi?')){"
-"fetch('/api/cmd?c=exit',{method:'POST'}).then(()=>{alert('Setup Mode closed. Device is reconnecting to home Wi-Fi.');});"
-"}}"
-"</script></body></html>";
-
+        String html = R"HTML(<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PREVENTA setup</title>
+<style>*{box-sizing:border-box}body{margin:0;background:#f3f5fa;color:#182237;font:16px/1.5 system-ui,sans-serif}.wrap{max-width:620px;margin:auto;padding:24px 16px 48px}h1{font-size:28px;margin:0}h2{font-size:20px;margin:0 0 8px}.sub,p{color:#506078}.card{background:white;border:1px solid #dce2ee;border-radius:16px;padding:20px;margin:18px 0;box-shadow:0 3px 14px #14243b08}label{display:block;margin-top:14px;font-weight:600}input,button{width:100%;font:inherit;border-radius:10px;padding:12px}input{border:1px solid #aebbd0;margin-top:5px}button{background:#cf3442;color:white;border:0;font-weight:650;margin-top:14px;cursor:pointer}button.secondary{background:#263c58}button:disabled{opacity:.5;cursor:wait}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.metric{background:#f2f5fa;padding:12px;border-radius:10px}.value{font-size:24px;font-weight:700}.label{font-size:13px;color:#506078}.status{padding:12px;background:#eef3fb;border-radius:10px;margin-top:12px;overflow-wrap:anywhere}small{color:#506078}a{color:#a92535}details{margin-top:12px}button:focus-visible,input:focus-visible{outline:3px solid #e4a824;outline-offset:3px}</style>
+<div class="wrap"><header><h1>PREVENTA setup</h1><p class="sub">Connect to home Wi-Fi and check your sensors.</p></header>
+<section class="card"><h2>1. Connect to Wi-Fi</h2><p>Use your home 2.4 GHz network. Your Wi-Fi password stays on this device.</p><form id="wifi"><label for="nearby">Nearby networks</label><select id="nearby" style="width:100%;padding:12px;font:inherit"><option value="">Scanning... or enter a name below</option></select><label for="ssid">Wi-Fi name</label><input id="ssid" name="ssid" list="networks" maxlength="32" required autocomplete="off"><datalist id="networks">)HTML";
+        // Async scanning avoids blocking monitoring whenever the setup page opens.
+        int n = WiFi.scanComplete();
+        if (n >= 0) for (int i = 0; i < n; ++i) html += "<option value='" + escapeSetupHtml(WiFi.SSID(i)) + "'></option>";
+        if (n != WIFI_SCAN_RUNNING) WiFi.scanNetworks(true);
+        html += R"HTML(</datalist><label for="pass">Wi-Fi password</label><input id="pass" name="pass" type="password" maxlength="63" autocomplete="new-password"><label style="font-weight:400"><input id="show" type="checkbox" style="width:auto"> Show password</label><button id="connect">Save and connect</button></form><div id="wifi_status" class="status" role="status">Checking connection...</div><p><small>After connecting, return your phone to the internet and open PREVENTA to add your device using its QR card. No pairing code is needed.</small></p></section>
+<section class="card"><h2>2. Live sensors</h2><div class="grid"><div class="metric"><div id="temp" class="value">--</div><div class="label">Temperature (&#176;C)</div></div><div class="metric"><div id="hum" class="value">--</div><div class="label">Humidity (%)</div></div><div class="metric"><div id="gas" class="value">--</div><div class="label">MQ-7 estimate (ppm)</div></div><div class="metric"><div id="current" class="value">--</div><div class="label">Current (A RMS)</div></div></div><p id="tier">Checking monitoring...</p><small id="camera">Checking camera...</small></section>
+<section class="card"><h2>3. Calibrate sensors</h2><p>Calibrate in clean air after the sensors settle. Disconnect all appliances from the monitored outlet. Keep the mains enclosure closed.</p><button class="secondary" data-path="/api/calibrate/baseline">Calibrate sensor baselines</button><small>Collects 30 sensor samples (about one minute).</small><button class="secondary" data-path="/api/acs712/zero?no_load=1">Set zero current</button><small>Measures the unloaded offset and background noise. The previous calibration is retained if the supply is unstable.</small><button class="secondary" data-path="/api/camera/recalibrate">Adjust camera automatically</button><small>Resets exposure and white balance. This does not train the AI or memorize the room.</small><div id="cal_status" class="status" role="status">No calibration running.</div></section><p><small>Local detection continues during Wi-Fi setup. Account ownership, device rooms and alerts are managed in the PREVENTA app.</small></p></div>
+<script>
+const byId=id=>document.getElementById(id);let calibrating=false;
+async function call(path,body){const r=await fetch(path,{method:'POST',headers:{'X-Preventa-Setup':'1','Content-Type':'application/x-www-form-urlencoded'},body,cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.message||'Please retry.');return d;}
+byId('nearby').onchange=e=>{if(e.target.value)byId('ssid').value=e.target.value;};let networkTries=0;async function scan(){try{const r=await fetch('/api/networks',{cache:'no-store'});const d=await r.json();if(d.networks.length){byId('nearby').replaceChildren(new Option('Choose your Wi-Fi network',''),...d.networks.map(n=>new Option(n.ssid+' ('+n.rssi+' dBm)',n.ssid)));}else if(d.pending&&networkTries++<15)setTimeout(scan,1000);else byId('nearby').replaceChildren(new Option('Enter the Wi-Fi name below',''));}catch{}}scan();
+byId('show').onchange=e=>byId('pass').type=e.target.checked?'text':'password';
+byId('wifi').onsubmit=async e=>{e.preventDefault();byId('connect').disabled=true;try{const d=await call('/save',new URLSearchParams(new FormData(e.target)));byId('wifi_status').textContent=d.message;}catch(e){byId('wifi_status').textContent=e.message;}finally{byId('connect').disabled=false;}};
+document.querySelectorAll('[data-path]').forEach(b=>b.onclick=async()=>{if(!confirm(b.dataset.path.includes('camera')?'Adjust camera exposure and white balance?':'Confirm clean air and no appliances connected to the monitored outlet.'))return;calibrating=true;document.querySelectorAll('[data-path]').forEach(x=>x.disabled=true);try{byId('cal_status').textContent='Measuring. Keep the device still...';const d=await call(b.dataset.path);byId('cal_status').textContent=d.message;}catch(e){byId('cal_status').textContent=e.message;}finally{calibrating=false;document.querySelectorAll('[data-path]').forEach(x=>x.disabled=false);}});
+let polling=false;async function poll(){if(polling)return;polling=true;try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();['temp','hum','gas','current'].forEach(k=>byId(k).textContent=Number.isFinite(d[k])?d[k].toFixed(k==='current'?2:1):'--');byId('tier').textContent='Monitoring: Tier '+d.tier+(d.warmup?' | Learning sensor baselines: '+d.baseline_samples+'/30':'');byId('camera').textContent='Camera: '+d.camera;byId('wifi_status').textContent=d.wifi_connected?'Connected to '+d.wifi_ssid+'. Return to the PREVENTA app.':'Not connected yet. Check the Wi-Fi name/password if this persists.';if(!calibrating&&d.camera_calibration)byId('cal_status').textContent=d.camera_calibration;}catch{byId('wifi_status').textContent='Reconnect to the device Wi-Fi to continue setup.';}finally{polling=false;}}poll();setInterval(poll,2500);
+</script></html>)HTML";
         webServer.sendHeader("Cache-Control", "no-store");
         webServer.send(200, "text/html; charset=utf-8", html);
     });
-
-    webServer.on("/save", HTTP_POST, []() {
-        String req_ssid = webServer.arg("ssid");
-        String req_pass = webServer.arg("pass");
-        saveWifiCredentials(req_ssid.c_str(), req_pass.c_str());
-
-        String res = "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'></head>"
-                     "<body style='background:#121212;color:#eee;font-family:sans-serif;text-align:center;padding:40px;'>"
-                     "<h2 style='color:#4caf50;'>Credentials Saved!</h2>"
-                     "<p>PREVENTA is connecting to Wi-Fi: <b>" + escapeSetupHtml(req_ssid) + "</b>.</p>"
-                     "<p>Setup Mode will now close. Reconnect your phone to your home network.</p>"
-                     "</body></html>";
-        webServer.sendHeader("Cache-Control", "no-store");
-        webServer.send(200, "text/html; charset=utf-8", res);
-        delay(1000);
-        WiFi.disconnect();
-        stopCaptivePortal();
-    });
-
-    webServer.on("/api/pairing", HTTP_POST, []() {
-        if (webServer.header("X-Preventa-Setup") != "1" || g_owner_active.load()
-                || strcmp(g_remote_settings.activationState, "pending") == 0) {
-            webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"Pairing is only available for an unclaimed device in setup mode.\"}");
-            return;
+    webServer.on("/api/networks", HTTP_GET, []() {
+        JsonDocument doc; JsonArray networks = doc["networks"].to<JsonArray>();
+        const int n = WiFi.scanComplete(); doc["pending"] = n == WIFI_SCAN_RUNNING;
+        if (n >= 0) for (int i = 0; i < n; ++i) {
+            if (!WiFi.SSID(i).length()) continue;
+            JsonObject network = networks.add<JsonObject>(); network["ssid"] = WiFi.SSID(i); network["rssi"] = WiFi.RSSI(i);
         }
-        snprintf(g_pairing_code, sizeof(g_pairing_code), "%06lu", (unsigned long)(esp_random() % 1000000UL));
-        g_pairing_started_ms = millis();
-        g_pairing_publish_pending = true;
-        g_last_config_fetch_ms = millis() - 60000UL;
-        webServer.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"New pairing code generated. It will be published when home Wi-Fi connects.\"}");
+        String json; serializeJson(doc, json); webServer.sendHeader("Cache-Control", "no-store"); webServer.send(200, "application/json", json);
     });
-
     webServer.on("/api/status", HTTP_GET, []() {
-        auto quote = [](const char* value) { JsonDocument quoted; quoted.set(value); String result; serializeJson(quoted, result); return result; };
-        auto number = [](float value, int digits) { return isfinite(value) ? String(value, digits) : String("null"); };
-        String json = "{";
-        json += "\"device_id\":" + quote(g_device_id) + ",";
-        json += "\"activation_state\":" + quote(g_remote_settings.activationState) + ",";
-        json += "\"location\":" + quote(g_remote_settings.location) + ",";
-        const bool pairing_open = !g_owner_active.load() && g_pairing_code[0]
-            && preventa::pairingWindowOpen(millis(), g_pairing_started_ms);
-        json += "\"pairing_code\":" + quote(pairing_open ? g_pairing_code : "") + ",";
-        json += "\"pairing_remaining_sec\":" + String(pairing_open ? (preventa::pairingDurationMs - (millis() - g_pairing_started_ms)) / 1000UL : 0) + ",";
-        json += "\"mq7_ppm\":" + number(g_ui_mq7_ppm, 1) + ",";
-        json += "\"temp_c\":" + number(g_ui_temp, 1) + ",";
-        json += "\"humidity\":" + number(g_ui_hum, 1) + ",";
-        json += "\"current_a\":" + number(g_ui_current, 3) + ",";
-        json += "\"cam_link\":" + String(g_cam_present ? "true" : "false") + ",";
-        const char* cameraLinkState = !g_remote_settings.cameraEnabled ? "disabled" : g_cam_calibration_pending ? "recalibrating"
-            : g_cam_query_pending ? "capturing" : g_cam_sensor_fault ? "sensor_error" : g_cam_ping_pending ? "checking"
-            : g_cam_present ? "ready" : "no_reply";
-        json += "\"cam_link_status\":" + quote(cameraLinkState) + ",";
-        json += "\"cam_rx_bytes\":" + String(g_cam_rx_bytes) + ",";
-        json += "\"cam_fire_pct\":" + String(g_cam_latest_fire_pct) + ",";
-        json += "\"baseline_samples\":" + String(min(g_baseline_sample_count, BASELINE_SAMPLES)) + ",";
-        json += "\"baseline_target\":" + String(BASELINE_SAMPLES) + ",";
-        json += "\"photo_revision\":" + String(g_setup_photo_revision) + ",";
-        json += "\"capture_result\":\"" + String(setupResultName(g_setup_capture_result)) + "\",";
-        json += "\"capture_message\":" + quote(g_setup_capture_message) + ",";
-        json += "\"capture_elapsed_sec\":" + String(g_setup_capture_pending ? (millis() - g_cam_query_sent_ms) / 1000UL : 0) + ",";
-        json += "\"camera_calibration_result\":\"" + String(setupResultName(g_setup_cam_calibration_result)) + "\",";
-        json += "\"camera_calibration_message\":" + quote(g_setup_cam_calibration_message) + ",";
-        json += "\"photo_ready\":" + String(g_setup_photo ? "true" : "false") + ",";
-        json += "\"model_input_ready\":" + String(g_setup_model_input ? "true" : "false") + ",";
-        json += "\"preview_inference\":";
-        if (g_setup_capture_result == SetupResult::Accepted && g_setup_inference.fire_pct >= 0) {
-            json += "{\"fire_pct\":" + String(g_setup_inference.fire_pct)
-                    + ",\"no_fire_pct\":" + String(g_setup_inference.no_fire_pct)
-                    + ",\"camera_state\":\"" + STATE_LABELS[cameraStateForScore(g_setup_inference.fire_pct)]
-                    + "\",\"response_ms\":" + String(g_setup_inference.response_ms) + "},";
-        } else {
-            json += "null,";
-        }
-        json += "\"test_sms\":\"" + String(setupResultName(g_setup_sms_result.load())) + "\",";
-        json += "\"test_push\":\"" + String(setupResultName(g_setup_push_result.load())) + "\",";
-        json += "\"tier\":" + String(g_tier_test_override >= 0 ? g_tier_test_override : g_ui_tier) + ",";
-        const uint32_t hush_left = g_alarm_hush.remainingMs(effectiveAlertTier(), millis());
-        json += "\"buzzer_hushed\":" + String(hush_left > 0 ? "true" : "false") + ",";
-        json += "\"hush_remaining_sec\":" + String((hush_left + 999UL) / 1000UL) + ",";
-        json += "\"buzzer_active\":" + String(g_buzzer_active ? "true" : "false") + ",";
-        json += "\"relay_cut\":" + String(relayCutRequested() ? "true" : "false") + ",";
-        json += "\"wifi_connected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false");
-        json += "}";
-        webServer.sendHeader("Cache-Control", "no-store");
-        webServer.send(200, "application/json", json);
+        JsonDocument doc;
+        doc["temp"] = g_ui_temp; doc["hum"] = g_ui_hum; doc["gas"] = g_ui_mq7_ppm; doc["current"] = g_ui_current;
+        doc["tier"] = g_ui_tier; doc["warmup"] = g_warmup_active; doc["baseline_samples"] = g_baseline_sample_count;
+        doc["wifi_connected"] = WiFi.status() == WL_CONNECTED; doc["wifi_ssid"] = g_wifi_ssid;
+        doc["camera"] = !g_remote_settings.cameraEnabled ? "disabled" : g_cam_calibration_pending ? "adjusting" : g_cam_present ? "online" : "no recent reply";
+        if (g_setup_cam_calibration_result != SetupResult::Idle) doc["camera_calibration"] = g_setup_cam_calibration_message;
+        String json; serializeJson(doc, json);
+        webServer.sendHeader("Cache-Control", "no-store"); webServer.send(200, "application/json", json);
     });
-
-    webServer.on("/api/test_tier", HTTP_POST, []() {
-        const String value = webServer.arg("tier");
-        if (value.length() != 1 || value[0] < '0' || value[0] > '5') {
-            webServer.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Select a tier from 0 to 5.\"}");
-            return;
+    webServer.on("/save", HTTP_POST, []() {
+        if (!setupMutationAllowed()) return;
+        String ssid = webServer.arg("ssid"), pass = webServer.arg("pass");
+        if (ssid.isEmpty() || ssid.length() > 32 || (!pass.isEmpty() && (pass.length() < 8 || pass.length() > 63))) {
+            webServer.send(400, "application/json", "{\"message\":\"Enter a Wi-Fi name and its complete password (8-63 characters).\"}"); return;
         }
-        const int tier = value[0] - '0';
-        if (tier >= SMS_ALERT_TIER && webServer.header("X-Preventa-Setup") != "1") {
-            webServer.send(403, "application/json", "{\"status\":\"error\",\"message\":\"Start the alert test from the setup page.\"}");
-            return;
-        }
-        if (tier == 0) {
-            clearTierTest();
-            webServer.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Tier test cleared.\"}");
-            return;
-        }
-        if (g_ui_tier >= 3 || (tier >= SMS_ALERT_TIER && g_setup_alert_running.load())) {
-            webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"A live warning or a previous test message is still active.\"}");
-            return;
-        }
-        if (tier >= SMS_ALERT_TIER) {
-            g_setup_alert_running.store(true);
-            g_setup_sms_result.store(SetupResult::Pending);
-            g_setup_push_result.store(SetupResult::Pending);
-            if (xTaskCreate(sendSetupTestAlerts, "preventa-setup-test", 14336,
-                            reinterpret_cast<void*>(static_cast<uintptr_t>(tier)), 1, nullptr) != pdPASS) {
-                g_setup_sms_result.store(SetupResult::Failed);
-                g_setup_push_result.store(SetupResult::Failed);
-                g_setup_alert_running.store(false);
-            }
-        }
-        g_tier_test_override = tier;
-        g_tier_test_relay_cut = tier == 5 || (tier == 4 && webServer.arg("electrical") == "1");
-        g_tier_test_start_ms = millis();
-        updateLEDs(tier);
-        updateBuzzer(tier >= 4);
-        updateRelay();
-        const bool capture = tier >= 3 && requestCameraCapture(true);
-        String message = "Simulating Tier " + String(tier) + " for 30 seconds.";
-        if (tier >= 3 && !capture) message += " Camera is disabled or busy.";
-        webServer.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"" + message + "\"}");
+        saveWifiCredentials(ssid.c_str(), pass.c_str());
+        g_wifi_connect_requested = true;
+        webServer.send(200, "application/json", "{\"message\":\"Saved. Connecting to home Wi-Fi. Keep this page open until Connected appears.\"}");
     });
-
-    webServer.on("/api/camera/recalibrate", HTTP_POST, []() {
-        if (webServer.header("X-Preventa-Setup") != "1") {
-            webServer.send(403, "application/json", "{\"status\":\"error\",\"message\":\"Open the device setup page to recalibrate.\"}");
-            return;
-        }
-        if (g_ui_tier >= 3 || g_tier_test_override >= 3) {
-            webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"Resolve the active warning or clear the tier test before camera recalibration.\"}");
-            return;
-        }
-        if (!requestCameraRecalibration()) {
-            webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"Camera is disabled or already recalibrating.\"}");
-            return;
-        }
-        webServer.sendHeader("Cache-Control", "no-store");
-        webServer.send(202, "application/json", "{\"status\":\"ok\",\"message\":\"Camera recalibration started.\"}");
+    webServer.on("/api/calibrate/baseline", HTTP_POST, []() {
+        if (!setupMutationAllowed() || !setupCalibrationAllowed()) return;
+        runCalibration();
+        webServer.send(202, "application/json", "{\"message\":\"Baseline calibration started. Keep the area clear for 30 samples (about one minute).\"}");
     });
-
-    webServer.on("/api/capture", HTTP_POST, []() {
-        if (!requestCameraCapture(true)) {
-            webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"Camera is disabled or busy.\"}");
-            return;
-        }
-        webServer.sendHeader("Cache-Control", "no-store");
-        webServer.send(202, "application/json", "{\"status\":\"ok\",\"previous_photo_revision\":"
-                       + String(g_setup_photo_revision) + "}");
-    });
-
-    webServer.on("/api/capture.jpg", HTTP_GET, []() {
-        if (!g_setup_photo || g_setup_capture_result != SetupResult::Accepted
-            || (webServer.hasArg("v") && webServer.arg("v") != String(g_setup_photo_revision))) {
-            webServer.send(404, "text/plain", "Capture unavailable.");
-            return;
-        }
-        webServer.sendHeader("Cache-Control", "no-store");
-        webServer.send_P(200, "image/jpeg", reinterpret_cast<const char*>(g_setup_photo), g_setup_photo_size);
-    });
-
-    webServer.on("/api/model-input.bmp", HTTP_GET, []() {
-        if (!g_setup_model_input || g_setup_capture_result != SetupResult::Accepted
-            || (webServer.hasArg("v") && webServer.arg("v") != String(g_setup_photo_revision))) {
-            webServer.send(404, "text/plain", "Model input preview unavailable.");
-            return;
-        }
-        webServer.sendHeader("Cache-Control", "no-store");
-        webServer.send_P(200, "image/bmp", reinterpret_cast<const char*>(g_setup_model_input), kModelInputBmpBytes);
-    });
-
-    webServer.on("/api/relay", HTTP_POST, []() {
-        String act = webServer.arg("action");
-        if (act == "test") {
-            runRelayTest(5);
-        } else if (act == "cut") {
-            setManualRelayCut(true);
-        } else if (act == "restore") {
-            setManualRelayCut(false);
-        } else {
-            webServer.send(400, "application/json", "{\"status\":\"invalid_action\"}");
-            return;
-        }
-        String json = "{\"status\":\"ok\",\"relay_cut\":";
-        json += relayCutRequested() ? "true" : "false";
-        json += ",\"automatic_cut\":";
-        json += g_auto_relay_cut ? "true" : "false";
-        json += "}";
-        webServer.send(200, "application/json", json);
-    });
-
     webServer.on("/api/acs712/zero", HTTP_POST, []() {
-        if (webServer.arg("no_load") != "1") {
-            webServer.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Confirm the monitored outlet has no load.\"}");
-            return;
-        }
-        switch (calibrateAcsZero()) {
-            case AcsZeroResult::Ok:
-                webServer.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Zero-current offset saved.\"}");
-                break;
-            case AcsZeroResult::OutOfRange:
-                webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"The sensor voltage is out of the expected range. Check the ACS712 supply and signal.\"}");
-                break;
-            case AcsZeroResult::Unstable:
-                webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"The sensor reading is unstable. Unplug all monitored loads and try again.\"}");
-                break;
-            case AcsZeroResult::SaveFailed:
-                webServer.send(500, "application/json", "{\"status\":\"error\",\"message\":\"The offset could not be saved. Try again.\"}");
-                break;
-        }
+        if (!setupMutationAllowed() || !setupCalibrationAllowed()) return;
+        if (webServer.arg("no_load") != "1") { webServer.send(400, "application/json", "{\"message\":\"Confirm no monitored appliances are connected.\"}"); return; }
+        const AcsZeroResult result = calibrateAcsZero();
+        const char* message = result == AcsZeroResult::Ok ? "Zero current and the measured noise floor saved."
+            : result == AcsZeroResult::OutOfRange ? "Voltage is outside the expected range. Check the sensor supply and divider. Previous calibration retained."
+            : result == AcsZeroResult::Unstable ? "Offset drift, clipping or excessive noise detected. Unplug monitored loads and check the supply/ground. Previous calibration retained."
+            : "Could not save calibration. Previous calibration retained.";
+        JsonDocument doc; doc["message"] = message; doc["noise_A"] = g_acs_noise_v / ACS712_SENSITIVITY;
+        String json; serializeJson(doc, json); webServer.send(result == AcsZeroResult::Ok ? 200 : 409, "application/json", json);
     });
-
-    webServer.on("/api/sms", HTTP_POST, []() {
-        String num = webServer.arg("number");
-        num.trim();
-        if (num.isEmpty()) {
-            num = testSmsRecipient();
-        } else {
-            for (const char* separator : {" ", "(", ")", ".", "-"}) num.replace(separator, "");
-            if (num.length() == 11 && num.startsWith("09")) num = "+63" + num.substring(1);
-            if (num.length() == 12 && num.startsWith("639")) num = "+" + num;
-        }
-        if (!validSmsNumber(num.c_str())) {
-            webServer.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Enter a valid phone number or leave the field blank.\"}");
-            return;
-        }
-        String msg = webServer.arg("msg");
-        msg.trim();
-        if (msg.isEmpty()) msg = SETUP_TEST_SMS;
-        if (msg.length() > 160 || msg.indexOf(char(26)) >= 0 || msg.indexOf(char(27)) >= 0) {
-            webServer.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Use a short plain-text test message.\"}");
-            return;
-        }
-        if (trySendSMS(num.c_str(), msg.c_str())) {
-            webServer.send(200, "application/json", "{\"status\":\"sent\",\"message\":\"SMS accepted by the modem. Check the receiving phone.\"}");
-        } else {
-            webServer.send(503, "application/json", "{\"status\":\"error\",\"message\":\"SMS submission failed or the modem is busy. Check the modem, SIM and signal.\"}");
-        }
+    webServer.on("/api/camera/recalibrate", HTTP_POST, []() {
+        if (!setupMutationAllowed() || !setupCalibrationAllowed()) return;
+        const bool started = requestCameraRecalibration();
+        webServer.send(started ? 202 : 409, "application/json", started ? "{\"message\":\"Adjusting camera exposure and white balance...\"}" : "{\"message\":\"Camera is disabled or busy. Retry shortly.\"}");
     });
-
-    webServer.on("/api/cmd", HTTP_POST, []() {
-        String c = webServer.arg("c");
-        if (c == "exit") {
-            webServer.send(200, "application/json", "{\"status\":\"exiting\"}");
-            delay(500);
-            stopCaptivePortal();
-            return;
-        } else if (c == "calibrate") {
-            if (g_ui_tier >= 3 || g_tier_test_override > 0) {
-                webServer.send(409, "application/json", "{\"status\":\"error\",\"message\":\"Finish the active warning or tier test before calibration.\"}");
-                return;
-            }
-            runCalibration();
-            webServer.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Baseline calibration started. Keep the area clear for 30 samples.\"}");
-            return;
-        }
-        webServer.send(200, "application/json", "{\"status\":\"ok\"}");
-    });
-
     webServer.onNotFound([]() {
-        webServer.sendHeader("Location", "http://192.168.4.1/", true);
-        webServer.send(302, "text/plain", "");
+        if (webServer.uri().startsWith("/api/") || webServer.method() != HTTP_GET) { webServer.send(404, "application/json", "{\"message\":\"Not available in user setup.\"}"); return; }
+        webServer.sendHeader("Location", "http://192.168.4.1/", true); webServer.send(302, "text/plain", "");
     });
-
     webServer.begin();
 }
 
@@ -1871,6 +1525,10 @@ void connectWiFi() {
 
 void maintainWiFi() {
     static unsigned long lastAttempt = 0;
+    if (g_wifi_connect_requested) {
+        g_wifi_connect_requested = false; lastAttempt = millis();
+        WiFi.disconnect(); WiFi.begin(g_wifi_ssid, g_wifi_pass);
+    }
     if (WiFi.status() != WL_CONNECTED) {
         unsigned long now = millis();
         if (now - lastAttempt > 15000) {
@@ -2051,6 +1709,7 @@ void readSensorsAndRunPipeline() {
 
     float acs_adc_volts = analogReadMilliVolts(ACS712_ADC_PIN) / 1000.0f;
     float raw_acs_v     = acs_adc_volts * ACS712_DIVIDER_COMPENSATION;
+    g_measured_current_rms = readAcsRms();
 
     g_mq7_present = (mq7_adc_volts > 0.05f && mq7_adc_volts < 3.1f);
     if (acs_adc_volts <= 0.01f || acs_adc_volts >= 3.2f) g_acs712_present = false;
@@ -2108,6 +1767,7 @@ void runFullPipeline(float raw_mq7_v, float raw_temp, float raw_hum, float raw_a
 
     bool backend_ok = sendReadingToBackend(smoothed, derived, states, fusion, cam_dec,
                                             initial_tier, final_tier, resp);
+    maybeRequestAlertImage(final_tier, backend_ok);
 
     if (DEBUG_SERIAL_OUTPUT) {
         printDebugSummary(smoothed, states, fusion, final_tier, backend_ok);
@@ -2120,8 +1780,8 @@ void runFullPipeline(float raw_mq7_v, float raw_temp, float raw_hum, float raw_a
 SmoothedData stepSmoothing(float raw_mq7_v, float raw_acs_v, float temp, float hum) {
     SmoothedData s;
 
-    float raw_acs_clamped = constrain(raw_acs_v, 0.0f, 5.0f);
-    float current_raw = (raw_acs_clamped - ACS712_VZERO) / ACS712_SENSITIVITY;
+    (void)raw_acs_v;
+    const float current_raw = g_measured_current_rms;
 
     if (g_prev_smoothed_current < -900.0f) {
         s.acs_current = current_raw;
@@ -2246,7 +1906,7 @@ DerivedData stepDerivedFeatures(SmoothedData& s, bool temperature_valid) {
 // ============================================================================
 SensorStates stepSensorClassification(SmoothedData& s, DerivedData& d) {
     SensorStates st;
-    st.camera = g_camera_state_prev;
+    st.camera = g_vision_evidence.state(millis());
 
     if (g_warmup_active) {
         st.mq7 = 0; st.temperature = 0; st.acs712 = 0;
@@ -2392,15 +2052,15 @@ int stepInitialTierEstimate(SensorStates& st, int& tier_floor) {
 
     tier_floor = 0;
 
-    if (cam == 3) {
-        tier_floor = 5;
-    } else if (mq7 == 3 && temp >= 2 && dur_mq7 >= 20) {
+    if (mq7 == 3 && temp >= 2 && dur_mq7 >= 20) {
         tier_floor = 5;
     } else if (mq7 == 3 && temp == 3 && acs >= 2) {
         tier_floor = 5;
     } else if (mq7 == 3 || temp == 3 || acs == 3) {
         tier_floor = 3;
     }
+
+    if (cam == 3) tier_floor = max(tier_floor, 3);
 
     int gte1 = (mq7 >= 1) + (temp >= 1) + (acs >= 1);
     int gte2 = (mq7 >= 2) + (temp >= 2) + (acs >= 2);
@@ -2415,7 +2075,7 @@ int stepInitialTierEstimate(SensorStates& st, int& tier_floor) {
     if (cam >= 1 && gte1 >= 1) tier = max(tier, 3);
     if (cam >= 2 && gte2 >= 1) tier = max(tier, 4);
     if (eq3 >= 2 && dur >= 14) tier = max(tier, 4);
-    if (cam == 3 && gte2 >= 1) tier = max(tier, 5);
+    if (cam == 3 && gte2 >= 1) tier = max(tier, 4);
     if (eq3 >= 3 && dur >= 20) tier = max(tier, 5);
 
     return constrain(max(tier, tier_floor), 0, 5);
@@ -2486,48 +2146,11 @@ FusionData stepFusionLogic(SensorStates& st) {
 // ── STEP 7: CAMERA WAKE DECISION & ASYNC INFERENCE TRIGGER ──────────────────
 // ============================================================================
 CameraDecision stepCameraWakeDecision(SensorStates& st, FusionData& f, int initial_tier) {
-    CameraDecision cd;
-    cd.should_wake    = false;
-    cd.camera_state   = 0;
-    cd.confidence_pct = 0;
-    cd.warming_ticks  = g_camera_warming;
-    if (!g_remote_settings.cameraEnabled) return cd;
-
-    float dur_mq7  = g_persist.mq7.count         * SAMPLE_INTERVAL_SEC;
-    float dur_temp = g_persist.temperature.count  * SAMPLE_INTERVAL_SEC;
-    float dur_acs  = g_persist.acs712.count       * SAMPLE_INTERVAL_SEC;
-
-    if (st.mq7 >= 2 && st.temperature >= 1) cd.should_wake = true;
-    if (st.acs712 >= 2 && st.temperature >= 1) cd.should_wake = true;
-    if (st.mq7 >= 1 && st.acs712 >= 2) cd.should_wake = true;
-    if (st.mq7 == 3 || st.temperature == 3 || st.acs712 == 3) cd.should_wake = true;
-
-    if (g_persist.mq7.state >= 2         && dur_mq7  >= 20) cd.should_wake = true;
-    if (g_persist.temperature.state >= 2 && dur_temp >= 20) cd.should_wake = true;
-    if (g_persist.acs712.state >= 2      && dur_acs  >= 20) cd.should_wake = true;
-
-    if (initial_tier >= 3 || f.fusion_tier >= 3) cd.should_wake = true;
-
-    if (!cd.should_wake) {
-        g_camera_warming = 0;
-        return cd;
-    }
-
-    g_camera_warming++;
-    cd.warming_ticks = g_camera_warming;
-
-    if (g_camera_warming < 2) {
-        cd.camera_state = 0;
-        return cd;
-    }
-
-    // Trigger asynchronous non-blocking inference & capture query if none pending
-    if (millis() - g_last_cam_query_ms >= 3000) requestCameraCapture(false);
-
-    // Use latest confirmed camera state from background receiver
-    cd.confidence_pct = g_cam_latest_fire_pct;
-    cd.camera_state   = g_cam_latest_state;
-
+    (void)st; (void)f; (void)initial_tier;
+    CameraDecision cd = {};
+    cd.should_wake = g_remote_settings.cameraEnabled && !g_standby_active;
+    cd.camera_state = cd.should_wake ? g_vision_evidence.state(millis()) : 0;
+    cd.confidence_pct = cd.should_wake && g_vision_evidence.fresh(millis()) ? g_cam_latest_fire_pct : 0;
     return cd;
 }
 
@@ -2540,7 +2163,7 @@ int stepFinalTierDecision(int initial_tier, int tier_floor, FusionData& f, Senso
     int candidate = max(initial_tier, f.fusion_tier);
     int cam = st.camera;
 
-    if      (cam == 3 && candidate >= 2) candidate = max(candidate, 5);
+    if      (cam == 3) candidate = max(candidate, 3);
     else if (cam == 2 && candidate >= 3) candidate = max(candidate, 4);
     else if (cam == 1 && candidate >= 2) candidate = max(candidate, 3);
 
@@ -2895,8 +2518,24 @@ void flushDeferredReadingToBackend() {
     }
 }
 
+void maybeRequestAlertImage(int tier, bool readingAcknowledged) {
+    if (tier < 3) { g_alert_image_peak = 0; g_alert_image_attempts = 0; return; }
+    if (!readingAcknowledged || g_last_uploaded_tier < 3 || !g_owner_active.load()
+            || !g_remote_settings.cameraEnabled || g_portal_active || g_cam_query_pending || g_cam_image_streaming
+            || g_cam_calibration_pending || g_alert_image_attempts >= 3 || tier <= g_alert_image_peak
+            || (g_alert_image_attempts && millis() - g_last_alert_image_ms < 15000UL)) return;
+    g_cam_alert_request_id = esp_random();
+    if (!g_cam_alert_request_id) g_cam_alert_request_id = 1;
+    g_cam_alert_stream_verified = false;
+    g_cam_alert_expected = g_cam_query_pending = true;
+    g_cam_query_sent_ms = g_last_alert_image_ms = millis();
+    g_alert_image_request_tier = tier;
+    ++g_alert_image_attempts;
+    camSerial.printf("ALERT:%lu\n", static_cast<unsigned long>(g_cam_alert_request_id));
+}
+
 bool uploadCaptureToBackend(const uint8_t* jpeg, size_t len, float confidence) {
-    if (!g_owner_active.load()) return false;
+    if (!g_owner_active.load() || !g_cam_alert_expected || !g_cam_alert_stream_verified || g_ui_tier < 3 || g_last_uploaded_tier < 3) return false;
     if (!g_remote_settings.cameraEnabled) return false;
     if (WiFi.status() != WL_CONNECTED || g_portal_active) {
         Serial.println("[Capture] WiFi not connected or portal active — skipping capture upload.");
@@ -2917,11 +2556,13 @@ bool uploadCaptureToBackend(const uint8_t* jpeg, size_t len, float confidence) {
                        "Content-Disposition: form-data; name=\"confidence\"\r\n\r\n" +
                        String(confidence, 1) + "\r\n";
 
-    String classLabel = (confidence >= 60.0f) ? "fire" : ((confidence >= 30.0f) ? "smoke" : "normal");
+    String classLabel = confidence >= 50.0f ? "fire" : "no_fire"; // Binary classifier; no invented smoke class.
     String classField = "--" + boundary + "\r\n"
                         "Content-Disposition: form-data; name=\"classification\"\r\n\r\n" +
                         classLabel + "\r\n";
 
+    classField += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"capture_id\"\r\n\r\n"
+        + String(g_cam_alert_request_id, HEX) + "_" + String(g_cam_query_sent_ms, HEX) + "\r\n";
     String footer = "--" + boundary + "--\r\n";
 
     const size_t total_len = header.length() + len + confField.length() + classField.length() + footer.length();
@@ -3294,57 +2935,90 @@ bool validAcsZero(float zero) {
     return isfinite(zero) && zero >= 1.5f && zero <= 3.5f;
 }
 
+AcsWindow sampleAcsWindow() {
+    // 200 ms covers ten 50-Hz cycles / twelve 60-Hz cycles. Actual sample
+    // timestamps determine the window, rather than assuming delay(3) is exact.
+    double sum = 0, sum2 = 0;
+    unsigned count = 0;
+    AcsWindow result;
+    const uint32_t started = micros();
+    do {
+        const float adc = analogReadMilliVolts(ACS712_ADC_PIN) / 1000.0f;
+        const float voltage = adc * ACS712_DIVIDER_COMPENSATION;
+        result.clipped |= adc <= .01f || adc >= 3.2f;
+        sum += voltage; sum2 += voltage * voltage; ++count;
+        delayMicroseconds(300);
+    } while (uint32_t(micros() - started) < 200000UL);
+    result.mean = sum / count;
+    result.variance = max(0.0f, static_cast<float>(sum2 / count - result.mean * result.mean));
+    return result;
+}
+
+float readAcsRms() {
+    const AcsWindow sample = sampleAcsWindow();
+    g_acs712_present = !sample.clipped && validAcsZero(sample.mean);
+    if (!g_acs712_present) return g_measured_current_rms;
+    // Remove only measured unloaded noise power, never a guessed current.
+    return acsCurrentRms(sample, ACS712_VZERO, g_acs_noise_v, ACS712_SENSITIVITY);
+}
+
 AcsZeroResult sampleAcsZero(float& zero) {
-    constexpr int sample_count = 160;
-    constexpr float max_idle_spread = 0.5f * ACS712_SENSITIVITY;
-    float sum = 0.0f;
-    float minimum = 5.0f;
-    float maximum = 0.0f;
-    for (int i = 0; i < sample_count; i++) {
-        const float voltage = analogReadMilliVolts(ACS712_ADC_PIN) * (ACS712_DIVIDER_COMPENSATION / 1000.0f);
-        sum += voltage;
-        minimum = min(minimum, voltage);
-        maximum = max(maximum, voltage);
-        delay(3);
+    float means[5], variances[5];
+    for (int i = 0; i < 5; ++i) {
+        const AcsWindow sample = sampleAcsWindow();
+        if (sample.clipped || !validAcsZero(sample.mean)) return AcsZeroResult::OutOfRange;
+        means[i] = sample.mean; variances[i] = sample.variance;
     }
-    zero = sum / sample_count;
-    if (!validAcsZero(zero)) return AcsZeroResult::OutOfRange;
-    if (maximum - minimum > max_idle_spread) return AcsZeroResult::Unstable;
+    // Median window mean tolerates an isolated supply transient, unlike a
+    // peak-to-peak test in which a single outlier rejects the entire estimate.
+    for (int i = 1; i < 5; ++i) for (int j = i; j > 0 && means[j] < means[j-1]; --j) {
+        const float t = means[j]; means[j] = means[j-1]; means[j-1] = t;
+    }
+    for (int i = 1; i < 5; ++i) for (int j = i; j > 0 && variances[j] < variances[j-1]; --j) {
+        const float t = variances[j]; variances[j] = variances[j-1]; variances[j-1] = t;
+    }
+    zero = means[2];
+    // Sensor-side volts after divider compensation. These are engineering
+    // quality gates, not a substitute for a stable supply and unloaded outlet.
+    if (!acsCalibrationStable(means, variances)) return AcsZeroResult::Unstable;
+    g_acs_candidate_noise_v = sqrtf(variances[2]);
     return AcsZeroResult::Ok;
 }
 
 void initializeAcsZero() {
     if (preferences.begin("preventa-acs", true)) {
-        const float saved = preferences.getFloat("zero_v", NAN);
+        const String saved = preferences.getString("rms_cal", "");
+        const float legacy = preferences.getFloat("zero_v", NAN);
         preferences.end();
-        if (validAcsZero(saved)) {
-            ACS712_VZERO = saved;
-            Serial.printf("[ACS712] Saved zero point: %.4f V\n", ACS712_VZERO);
-            return;
+        JsonDocument doc;
+        if (!deserializeJson(doc, saved)) {
+            const float zero = doc["zero"] | NAN, noise = doc["noise"] | NAN;
+            if (validAcsZero(zero) && isfinite(noise) && noise >= 0 && noise <= .080f) {
+                ACS712_VZERO = zero; g_acs_noise_v = noise; return;
+            }
         }
+        if (validAcsZero(legacy)) ACS712_VZERO = legacy;
     }
-
-    float measured;
-    if (sampleAcsZero(measured) == AcsZeroResult::Ok) ACS712_VZERO = measured;
-    Serial.printf("[ACS712] Provisional zero point: %.4f V. Use the setup portal to save calibration.\n", ACS712_VZERO);
+    // Do not auto-learn a noise floor at boot: a load may be connected.
+    Serial.println("[ACS712] Use no-load zero calibration after the power supply settles.");
 }
 
 AcsZeroResult calibrateAcsZero() {
     float measured;
     const AcsZeroResult result = sampleAcsZero(measured);
     if (result != AcsZeroResult::Ok) return result;
+    JsonDocument doc; doc["zero"] = measured; doc["noise"] = g_acs_candidate_noise_v;
+    String encoded; serializeJson(doc, encoded);
     if (!preferences.begin("preventa-acs", false)) return AcsZeroResult::SaveFailed;
-    const size_t written = preferences.putFloat("zero_v", measured);
+    const bool written = preferences.putString("rms_cal", encoded) == encoded.length();
     preferences.end();
-    if (written != sizeof(float)) return AcsZeroResult::SaveFailed;
-
-    ACS712_VZERO = measured;
+    if (!written) return AcsZeroResult::SaveFailed;
+    ACS712_VZERO = measured; g_acs_noise_v = g_acs_candidate_noise_v;
+    g_measured_current_rms = 0;
     g_prev_smoothed_current = -999.0f;
-    g_baseline_current = DEFAULT_BASELINE_CURRENT;
-    g_dev_current = 0.0f;
-    g_persist.acs712 = {0, 0};
-    g_previous_acs_delta_direction = 0;
-    Serial.printf("[ACS712] Saved zero point: %.4f V\n", ACS712_VZERO);
+    g_baseline_current = DEFAULT_BASELINE_CURRENT; g_dev_current = 0;
+    g_persist.acs712 = {0, 0}; g_previous_acs_delta_direction = 0;
+    Serial.printf("[ACS712] Saved zero %.4f V; unloaded noise %.4f V RMS.\n", ACS712_VZERO, g_acs_noise_v);
     return AcsZeroResult::Ok;
 }
 
